@@ -1520,6 +1520,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx", extra = ["socks"] },
+    { name = "num2words" },
     { name = "pipecat-ai", extra = ["google", "openai", "websocket"] },
     { name = "python-socks" },
     { name = "uvicorn" },
@@ -1530,6 +1531,7 @@ dependencies = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.28,<1" },
+    { name = "num2words", specifier = "==0.5.14" },
     { name = "pipecat-ai", extras = ["openai", "google", "elevenlabs", "silero", "websocket"], git = "https://github.com/pipecat-ai/pipecat.git?rev=7cf75afc37f321ecce1822901351bc5fdc372e0b" },
     { name = "python-socks", extras = ["asyncio"], specifier = ">=2.7,<3" },
     { name = "uvicorn", specifier = ">=0.34,<1" },

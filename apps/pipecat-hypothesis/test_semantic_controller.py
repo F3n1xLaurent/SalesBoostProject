@@ -28,6 +28,462 @@ def meaning(**kwargs):
 
 
 class SemanticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_call_1574_accident_disclosure_gets_a_reaction_before_visit_farewell(self):
+        self.confirmed_booking()
+        self.s.context['subjectDescription']='Не участвовал в ДТП, зелёный отчёт.'
+        rust=self.keys[-1]
+        self.c.answers[self.keys[0]]={'status':'answered'}
+        self.c.texts[rust]='На машине рыжики есть?'
+        await self.c.speak(rust);self.phone_complete(self.c.last_question['response_id'])
+        before=dict(self.s.evidence.memory.facts)
+        await self.run_turn('Нет, рыжиков нет. Но у машины было ДТП.',
+            coverage={rust:'answered'},accident_disclosure=True,contextual_reply=True)
+        reply=self.c.player.queue_frame.call_args.args[0].text
+        self.assertIn('предупредили про ДТП',reply)
+        self.assertIn('при осмотре',reply)
+        self.assertIn('До встречи',reply)
+        self.assertNotIn('устраивает',reply)
+        self.assertEqual(reply.count('Спасибо'),1)
+        self.assertEqual(self.s.evidence.memory.facts,before)
+        self.assertEqual(self.s.context['subjectDescription'],'Не участвовал в ДТП, зелёный отчёт.')
+        self.assertIn('у машины было ДТП',self.c.accident_notice['quote'])
+        self.assertTrue(self.c.visit_confirmed)
+        self.assertTrue(self.s.playback.finish_requested)
+        self.assertEqual(self.s.finish_response_id,self.c.last_clip['response_id'])
+        self.assertFalse(hasattr(self.c.llm,'request_reason'))
+
+    async def test_call_1574_late_accident_disclosure_replaces_an_already_queued_plain_farewell(self):
+        self.confirmed_booking();self.c.answers={key:{'status':'answered'} for key in self.keys}
+        await self.c.perform('advance','Рыжиков нет.',self.c.epoch)
+        old=self.c.last_clip['response_id']
+        self.s.evidence.delivery.response(old)['interrupted']=True
+        self.s.playback.generated=False;self.s.playback.synthesizing=False
+        await self.c.new_input()
+        await self.run_turn('Но у машины было ДТП.',accident_disclosure=True,contextual_reply=True)
+        reply=self.c.player.queue_frame.call_args.args[0].text
+        self.assertIn('предупредили про ДТП',reply)
+        self.assertNotEqual(self.s.finish_response_id,old)
+        self.assertEqual(self.s.finish_response_id,self.c.last_clip['response_id'])
+
+    async def test_accident_notice_precedes_the_next_question_and_is_not_repeated(self):
+        self.c.started=True
+        first,second=self.keys
+        await self.c.speak(first);self.phone_complete(self.c.last_question['response_id'])
+        self.c.player.queue_frame.reset_mock()
+        await self.run_turn('Рыжиков нет, но было ДТП.',coverage={first:'answered'},accident_disclosure=True)
+        reply=self.c.player.queue_frame.call_args.args[0].text
+        self.assertIn('предупредили про ДТП',reply)
+        self.assertIn(self.c.texts[second],reply)
+        self.assertEqual(reply.count('?'),1)
+        self.assertEqual(self.c.accident_notice_response,self.c.last_clip['response_id'])
+        self.phone_complete(self.c.last_question['response_id'])
+        await self.run_turn('По второму вопросу да, и ДТП было.',coverage={second:'answered'},accident_disclosure=True)
+        self.assertNotIn('предупредили про ДТП',self.c.player.queue_frame.call_args.args[0].text)
+
+    async def test_accident_statement_does_not_skip_a_real_buyer_question_or_phone_ack(self):
+        self.confirmed_booking();self.c.answers={key:{'status':'answered'} for key in self.keys}
+        await self.run_turn('У машины было ДТП. Вы её для себя подбираете?',
+            accident_disclosure=True,other_questions=True,reply_focus='beneficiary')
+        self.c.player.queue_frame.assert_not_awaited()
+        self.assertEqual(self.c.pending_after_native[0],'advance')
+        self.assertFalse(self.s.playback.finish_requested)
+        self.c.llm.spoken_text['buyer-answer']='Для себя.'
+        self.s.evidence.delivery.response('buyer-answer').update(generated_done=True,tts_done=True)
+        self.s.evidence.delivery.segment('buyer-answer-tag','buyer-answer')
+        await self.c.fallback_done('buyer-answer');await asyncio.sleep(.025)
+        self.c.player.queue_frame.assert_not_awaited()
+        self.phone_complete('buyer-answer');await asyncio.sleep(.05)
+        self.assertIn('предупредили про ДТП',self.c.player.queue_frame.call_args.args[0].text)
+        self.assertTrue(self.s.playback.finish_requested)
+
+    async def test_incomplete_accident_clause_does_not_trigger_a_notice_or_close(self):
+        self.confirmed_booking();self.c.answers={key:{'status':'answered'} for key in self.keys}
+        await self.run_turn('Но после ДТП автомобиль...',control='fragment',accident_disclosure=True)
+        self.assertIsNone(self.c.accident_notice)
+        self.assertFalse(self.s.playback.finish_requested)
+        self.c.player.queue_frame.assert_not_awaited()
+
+    async def test_accident_denial_keeps_the_existing_visit_farewell(self):
+        self.confirmed_booking()
+        await self.run_turn('Рыжиков нет, ДТП не было.',coverage={key:'answered' for key in self.keys},accident_disclosure=False)
+        self.assertEqual(self.c.player.queue_frame.call_args.args[0].text,self.c.texts['visit_farewell'])
+        self.assertIsNone(self.c.accident_notice)
+
+    async def test_callback_after_accident_does_not_replace_the_terminal_decision_with_a_visit(self):
+        self.confirmed_booking();self.c.answers={key:{'status':'answered'} for key in self.keys}
+        await self.run_turn('Машина была в ДТП. Перезвоните, пожалуйста, позже.',control='callback',accident_disclosure=True)
+        self.assertEqual(self.c.terminal_action,'close_callback')
+        self.assertEqual(self.s.evidence.memory.closing_reason,'callback_requested')
+        self.assertNotIn('при осмотре',self.c.player.queue_frame.call_args.args[0].text)
+
+    async def test_accident_disclosure_requires_confident_current_assertion(self):
+        text='У машины было ДТП.'
+        body=payload(self.c,text)
+        self.assertIn('accident_disclosure',body['questions'])
+        answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+        for probability,expected in ((.97,True),(.85,False)):
+            answers['accident_disclosure']={'choice':'yes','probabilities':{'yes':probability,'no':1-probability}}
+            self.c.http.post=AsyncMock(return_value=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers}))
+            with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,text)
+            self.assertEqual(result['accident_disclosure'],expected)
+
+    async def test_call_1571_generated_year_is_corrected_before_speech_reservation(self):
+        original='Сейчас езжу на Toyota Camry, двухтысячного восемнадцатого года, бензин.'
+        self.assertEqual(self.c.approve_speech_sentence(original,'year'),
+            'Сейчас езжу на Toyota Camry, две тысячи восемнадцатого года, бензин.')
+
+    async def test_call_1577_generated_millions_are_masculine(self):
+        self.assertEqual(self.c.approve_speech_sentence('Цена две миллиона рублей.','price'),
+            'Цена два миллиона рублей.')
+
+    async def test_dynamic_spoken_price_rebuilds_audio_if_the_supplied_pcm_has_old_wording(self):
+        original='Цена 2 299 998 рублей.'
+        expected='Цена два миллиона двести девяносто девять тысяч девятьсот девяносто восемь рублей.'
+        pcm=b'\x02\x00'*1600
+        with patch('dialogue_controller.voice_clip',new=AsyncMock(return_value=pcm)) as voice:
+            await self.c.speak(text=original,pcm=b'\x01\x00'*1600)
+        self.assertEqual(voice.await_args.args[1],expected)
+        frame=self.c.player.queue_frame.call_args.args[0]
+        self.assertEqual(frame.text,expected);self.assertEqual(frame.pcm,pcm)
+
+    async def test_year_normalization_cannot_bypass_duplicate_speech_reservations(self):
+        original='Езжу на Camry двухтысячного восемнадцатого года.'
+        expected='Езжу на Camry две тысячи восемнадцатого года.'
+        self.assertEqual(self.c.approve_speech_sentence(original,'first'),expected)
+        self.assertFalse(self.c.approve_speech_sentence('Езжу на Camry 2018 года.','second'))
+
+    async def test_call_1568_service_question_uses_car_word_before_audio_preparation(self):
+        topic=self.keys[0]
+        self.s.evidence.memory.topics.required[0]['question']='У авто есть сервисная книжка?'
+        texts={r['key']:r['question'] for r in self.s.evidence.memory.topics.required}
+        with patch('dialogue_controller.prepare_questions',new=AsyncMock(return_value=texts)),patch('dialogue_controller.voice_clip',new=AsyncMock(return_value=b'\x01\x00'*1600)) as voice:
+            await self.c.prepare()
+        self.assertEqual(self.c.texts[topic],'У автомобиля есть сервисная книжка?')
+        self.assertIn(self.c.texts[topic],[call.args[1] for call in voice.await_args_list])
+
+    async def test_call_1571_receipt_is_not_evidence_that_a_service_book_exists(self):
+        self.c.started=True
+        topic=self.keys[0]
+        self.c.texts[topic]='У автомобиля есть сервисная книжка?'
+        self.s.evidence.memory.topics.required[0]['question']=self.c.texts[topic]
+        await self.c.speak(topic)
+        self.s.evidence.delivery.response(self.c.last_question['response_id'])['interrupted']=True
+        body=payload(self.c,'Отлично.')
+        answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+        for key in answers:
+            if key.startswith('coverage:'):answers[key]={'choice':'answered','probabilities':{'answered':.99,'unanswered':.01}}
+        self.c.http.post=AsyncMock(return_value=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers}))
+        with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,'Отлично.')
+        self.assertTrue(all(status=='unanswered' for status in result['coverage'].values()))
+        self.assertEqual(result['response_seen'],[])
+        self.assertFalse(result['contextual_reply'])
+
+    async def test_call_1571_short_receipt_during_the_service_question_keeps_its_audio(self):
+        topic=self.keys[0];self.c.texts[topic]='Скажите, у авто есть сервисная книжка?'
+        await self.c.speak(topic);identifier=self.c.last_question['response_id']
+        self.s.evidence.delivery.segment('service-audio',identifier);self.s.playback.pending.add('service-audio')
+        # Prod 1571, seq 1218–1262: 75.99 ms "Отлично" cleared the
+        # unsealed service-book audio and was then saved as custom:2=answered.
+        turn=Turn(True,75.99,number=2,question=dict(self.c.last_question),question_audio_sending=True)
+        self.monitor.turn=turn;self.s.evidence.turn=2;self.c.receive=Mock()
+        llm=GatedRealtime(self.s,self.monitor,api_key='test');self.c.llm=llm
+        llm.items['receipt']=(turn,True);llm.send_client_event=AsyncMock();llm._handle_interruption=AsyncMock()
+        llm.broadcast_frame=AsyncMock(side_effect=lambda *args:self.c.serializer.queue_cleared_event.set())
+        with patch.object(GatedRealtime.__bases__[0],'handle_evt_input_audio_transcription_completed',new=AsyncMock()):
+            await llm.handle_evt_input_audio_transcription_completed(SimpleNamespace(item_id='receipt',transcript='Отлично.'))
+        llm._handle_interruption.assert_not_awaited();llm.broadcast_frame.assert_not_awaited()
+        self.c.receive.assert_not_called();self.assertIn('service-audio',self.s.playback.pending)
+        self.assertFalse(self.c.answers)
+        self.assertFalse(self.s.evidence.delivery.response(identifier)['interrupted'])
+        self.assertTrue(any(e['event']=='plan_receipt_overlap_ignored' for e in self.s.evidence.events))
+
+    async def test_plan_receipt_guard_preserves_real_answers_and_visit_acceptance(self):
+        await self.c.speak(self.keys[0])
+        turn=Turn(True,300,number=2,question=dict(self.c.last_question),question_audio_sending=True)
+        for text in ('Отлично.','Понятно.','Хорошо.'):self.assertTrue(self.c.ignores_plan_receipt(text,turn),text)
+        for text in ('Да.','Нет.','Стоп.','Отлично?','Отлично, сервисная книжка есть.','Вас не слышно.'):
+            self.assertFalse(self.c.ignores_plan_receipt(text,turn),text)
+        turn.question_audio_sending=False
+        self.assertFalse(self.c.ignores_plan_receipt('Отлично.',turn))
+        turn.question_audio_sending=True;turn.duration_ms=900
+        self.assertFalse(self.c.ignores_plan_receipt('Отлично.',turn))
+        turn.duration_ms=300;turn.interrupted=True
+        self.assertFalse(self.c.ignores_plan_receipt('Отлично.',turn))
+        turn.interrupted=False;turn.question={'kind':'plan','topic':'visit','response_id':'proposal'}
+        self.assertFalse(self.c.ignores_plan_receipt('Отлично.',turn))
+
+    async def test_service_book_fact_after_a_receipt_is_still_saved(self):
+        topic=self.keys[0]
+        self.s.evidence.memory.topics.required[0]['question']='У автомобиля есть сервисная книжка?'
+        self.c.texts[topic]=self.s.evidence.memory.topics.required[0]['question']
+        await self.c.speak(topic)
+        text='Отлично, сервисная книжка есть.'
+        body=payload(self.c,text)
+        answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+        answers['coverage:'+topic]={'choice':'answered','probabilities':{'answered':.99,'unanswered':.01}}
+        self.c.http.post=AsyncMock(return_value=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers}))
+        with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,text)
+        self.assertEqual(result['coverage'][topic],'answered')
+        self.assertIn(topic,result['response_seen'])
+
+    async def test_call_1568_ambiguous_names_cannot_authorize_reintroducing_the_customer(self):
+        await self.c.speak('name')
+        text='Андрей Маша'
+        body=payload(self.c,text)
+        answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+        answers['name']={'choice':'wrong','probabilities':{'wrong':.97,'no':.03}}
+        self.c.http.post=AsyncMock(return_value=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers}))
+        with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,text)
+        self.assertFalse(result['name'])
+        self.assertFalse(result['name_confirmation'])
+
+    async def test_requested_identity_repeat_and_wrong_name_correction_require_current_evidence(self):
+        await self.c.speak('name')
+        for intent,text in [('repeat','Повторите, как вас зовут?'),('wrong','Вас зовут Михаил, правильно?'),('confirm','Андрей, правильно?')]:
+            body=payload(self.c,text)
+            self.assertIn('identity_requested_now',body['questions'])
+            answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+            answers['name']={'choice':intent,'probabilities':{intent:.97,'no':.03}}
+            answers['identity_requested_now']={'choice':'yes','probabilities':{'yes':.97,'no':.03}}
+            self.c.http.post=AsyncMock(return_value=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers}))
+            with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,text)
+            self.assertEqual(result['name'],intent!='confirm')
+            self.assertEqual(result['name_confirmation'],intent=='confirm')
+        self.assertEqual(self.c.http.post.await_count,1)
+
+    async def test_uncertain_identity_permission_cannot_repeat_a_supplied_name(self):
+        await self.c.speak('name')
+        text='Андрей, да, машина в наличии.'
+        body=payload(self.c,text)
+        answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+        answers['name']={'choice':'yes','probabilities':{'yes':.97,'no':.03}}
+        answers['identity_requested_now']={'choice':'yes','probabilities':{'yes':.6,'no':.4}}
+        self.c.http.post=AsyncMock(return_value=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers}))
+        with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,text)
+        self.assertFalse(result['name'])
+
+    async def test_call_1568_information_invitation_keeps_the_next_unanswered_question(self):
+        self.c.started=True
+        await self.c.speak('name')
+        self.c.answers['availability']={'status':'answered'}
+        self.c.answers[self.keys[0]]={'status':'answered'}
+        await self.run_turn('Андрей, какая ещё информация вас интересует по автомобилю?',
+            next_question=True,plan_permission=True,request_scope='plan_only')
+        reply=self.c.player.queue_frame.call_args.args[0].text
+        self.assertEqual(reply,self.c.texts[self.keys[1]])
+        self.assertNotIn(self.c.texts['name'],reply)
+        self.assertFalse(hasattr(self.c.llm,'request_reason'))
+
+    async def test_conflicting_buyer_part_does_not_erase_a_verified_information_invitation(self):
+        text='Андрей, какая ещё информация интересует по автомобилю?'
+        body=payload(self.c,text)
+        answers={key:{'choice':next(iter(q['criteria'])),'probabilities':{next(iter(q['criteria'])):.99}} for key,q in body['questions'].items()}
+        answers['other_questions']={'choice':'plan_only','probabilities':{'plan_only':.97,'yes':.03}}
+        answers['plan_permission']={'choice':'yes','probabilities':{'yes':.97,'no':.03}}
+        answers['buyer_part:0']={'choice':'yes','probabilities':{'yes':.97,'no':.03}}
+        main=SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':answers})
+        for direction,expected in [('invitation',False),('buyer',True),('mixed',True),('unclear',True)]:
+            review={'direction':{'choice':direction,'probabilities':{direction:.98}}}
+            self.c.http.post=AsyncMock(side_effect=[main,SimpleNamespace(raise_for_status=lambda:None,json=lambda:{'answers':review})])
+            with patch.dict(os.environ,{'PROXYAPI_API_KEY':'test'}):result=await interpret(self.c,text)
+            self.assertEqual(result['other_questions'],expected)
+            self.assertEqual(result['next_question'],direction!='buyer')
+            if direction=='invitation':self.assertEqual(result['buyer_question_parts'],[])
+            self.assertEqual(self.c.http.post.await_count,2)
+
+    async def test_call_1577_explicit_first_call_question_owns_the_opening(self):
+        original=('Звоню по объявлению по поводу нового Jeland J6, комплектация Актив. '
+            'У вас указана цена без скидок 2 299 998 рублей. '
+            'Подскажите, если я приеду покупать за наличные, без кредита и трейд-ин, эта цена останется прежней?')
+        row={'key':'custom:price','question':original}
+        self.s.evidence.memory.topics.required=[row]
+        with patch('dialogue_controller.prepare_questions',new=AsyncMock(return_value={row['key']:original})),patch('dialogue_controller.voice_clip',new=AsyncMock(return_value=b'\x01\x00'*1600)):
+            await self.c.prepare()
+        self.assertEqual(self.c.opening_topic,row['key'])
+        self.assertIn('Jeland J6',self.c.texts['opening'])
+        self.assertNotIn('ещё продаётся',self.c.texts['opening'])
+        self.assertNotIn('Звоню по объявлению',self.c.texts['opening_followup'])
+        self.assertIn('два миллиона двести девяносто девять тысяч девятьсот девяносто восемь',self.c.texts['opening_followup'])
+        self.assertEqual(self.s.evidence.memory.topics.required[0]['question'],original)
+        self.assertIn('комплектация Актив',self.c.texts['opening_followup'])
+        self.assertIn('без кредита и трейд-ин',self.c.texts['opening_followup'])
+        self.c.opening_sent=False;self.c.started=False
+        await self.run_identity_turn('Добрый день.')
+        self.assertEqual(self.c.asked[row['key']],1)
+        self.assertEqual(self.c.last_question['topic'],row['key'])
+        identifier=self.c.last_question['response_id']
+        self.phone_complete(identifier)
+        self.c.player.queue_frame.reset_mock()
+        await self.run_turn('Да, при оплате наличными цена сохранится.',coverage={row['key']:'answered'})
+        self.assertEqual(self.c.asked[row['key']],1)
+        self.assertNotIn('Звоню по объявлению',self.c.player.queue_frame.call_args.args[0].text)
+        self.assertIn(row['key'],self.c.answers)
+
+    async def test_call_1577_repair_preserves_price_context_without_announcing_the_call_again(self):
+        row={'key':'custom:price','question':'Звоню по объявлению Jeland J6, комплектация Актив. Цена 2 299 998 рублей останется прежней при оплате наличными без кредита и трейд-ин?'}
+        self.s.evidence.memory.topics.required=[row]
+        with patch('dialogue_controller.prepare_questions',new=AsyncMock(return_value={row['key']:row['question']})),patch('dialogue_controller.voice_clip',new=AsyncMock(return_value=b'\x01\x00'*1600)):
+            await self.c.prepare()
+        self.c.started=True;await self.c.speak('opening')
+        self.s.evidence.delivery.response(self.c.last_question['response_id'])['interrupted']=True
+        await self.c.replay_question('plan:'+row['key'])
+        reply=self.c.player.queue_frame.call_args.args[0].text
+        self.assertNotIn('Звоню',reply)
+        for anchor in ('Jeland J6','комплектация Актив','два миллиона двести девяносто девять тысяч девятьсот девяносто восемь','наличными','без кредита и трейд-ин'):
+            self.assertIn(anchor,reply)
+        self.assertEqual(self.c.asked[row['key']],1)
+        self.assertEqual(self.c.last_question['topic'],row['key'])
+
+    async def test_booking_does_not_retire_an_unasked_price_question_with_its_opening(self):
+        row={'key':'custom:price','question':'Звоню по объявлению нового Jeland J6. Цена 2 299 998 рублей сохранится при оплате наличными без кредита и трейд-ин?'}
+        self.s.evidence.memory.topics.required=[row]
+        with patch('dialogue_controller.prepare_questions',new=AsyncMock(return_value={row['key']:row['question']})),patch('dialogue_controller.voice_clip',new=AsyncMock(return_value=b'\x01\x00'*1600)):
+            await self.c.prepare()
+        self.confirmed_booking();self.c.opening_sent=False
+        self.assertIn(row,self.c.unasked())
+        await self.c.perform('advance','Да, ждём завтра в 10.',self.c.epoch)
+        reply=self.c.player.queue_frame.call_args.args[0].text
+        self.assertIn('два миллиона двести девяносто девять тысяч девятьсот девяносто восемь',reply)
+        self.assertNotIn('Звоню',reply)
+        self.assertFalse(self.s.playback.finish_requested)
+        self.assertEqual(self.c.last_question['topic'],row['key'])
+
+    async def test_call_1577_connection_check_does_not_reinterpret_the_pending_intro_as_a_new_request(self):
+        self.c.started=True
+        await self.c.speak('opening')
+        identifier=self.c.last_question['response_id']
+        self.s.evidence.delivery.response(identifier)['interrupted']=True
+        old={'text':'Автомобили с пробегом. Меня зовут Руслан, добрый день.','turn':2,'question':None}
+        current={'text':'Алло.','turn':3,'question':None}
+        self.c.active_batch=[old,current]
+        self.c.last_meaning=meaning(subject=True)
+        self.c.pending_after_native=('advance',old['text'],self.c.epoch,[old])
+        self.s.evidence.turn=3
+        self.c.player.queue_frame.reset_mock()
+        async def understand(controller,text):
+            return meaning(control='attention') if text==current['text'] else meaning(subject=True)
+        with patch('semantic_controller.interpret',new=AsyncMock(side_effect=understand)) as model:
+            await self.c.handle(old['text']+' '+current['text'],3,self.c.epoch)
+        self.assertEqual(model.await_args.args[1],current['text'])
+        self.assertFalse(hasattr(self.c.llm,'request_reason'))
+        self.assertEqual(self.c.player.queue_frame.await_count,1)
+        self.assertEqual(self.c.last_question['topic'],self.c.opening_topic)
+        self.assertEqual(self.c.asked[self.c.opening_topic],1)
+
+    async def test_pending_intro_does_not_swallow_an_appended_real_question(self):
+        self.c.started=True
+        old={'text':'Добрый день, меня зовут Руслан.','turn':2,'question':None}
+        current={'text':'Алло, машину подбираете для себя?','turn':3,'question':None}
+        self.c.active_batch=[old,current]
+        self.c.last_meaning=meaning(subject=True)
+        self.c.pending_after_native=('advance',old['text'],self.c.epoch,[old])
+        with patch('semantic_controller.interpret',new=AsyncMock(return_value=meaning(other_questions=True,reply_focus='beneficiary'))) as model:
+            await self.c.handle(old['text']+' '+current['text'],3,self.c.epoch)
+        self.assertIn(current['text'],model.await_args.args[1])
+        self.assertTrue(hasattr(self.c.llm,'request_reason'))
+
+    async def test_call_1577_redial_intent_survives_a_name_question_during_the_ack(self):
+        self.c.started=True;await self.c.speak('opening')
+        opening=self.c.last_question['response_id']
+        self.s.evidence.delivery.response(opening)['interrupted']=True
+        self.s.playback.generated=False;self.s.playback.synthesizing=False
+        self.s.evidence.turn=2
+        await self.run_turn('Вы по новому звоните? Вас неправильно соединили, перезвоните в отдел новых автомобилей.',
+            control='callback',other_questions=True)
+        self.assertEqual(self.c.pending_after_native[0],'close_callback')
+        self.c.llm.spoken_text['redial-ack']='Я поняла, перезвоню ещё раз.'
+        self.s.evidence.delivery.response('redial-ack')['interrupted']=True
+        await self.c.new_input();self.s.evidence.turn=3;self.monitor.turn=Turn(False,number=3)
+        self.c.player.queue_frame.reset_mock()
+        await self.run_identity_turn('Как я могу к вам обращаться?')
+        self.phone_complete(self.c.playing_id);await asyncio.sleep(.05)
+        spoken=[call.args[0].text for call in self.c.player.queue_frame.call_args_list]
+        self.assertFalse(any(self.c.texts['opening_body'] in text for text in spoken),spoken)
+        self.assertIn(self.c.texts['callback_farewell'],spoken[-1])
+        self.assertEqual(self.s.evidence.memory.closing_reason,'callback_requested')
+
+    async def test_callback_latch_prevents_old_open_or_advance_from_restarting_the_script(self):
+        self.c.started=True;self.c.opening_sent=False
+        await self.run_turn('Наберите ещё раз в отдел новых автомобилей.',control='callback')
+        self.assertEqual(self.c.terminal_action,'close_callback')
+        self.assertFalse(self.c.needs_opening())
+        self.assertIsNone(self.c.unfinished_question())
+        self.c.player.queue_frame.reset_mock()
+        await self.c.perform('open','Угу.',self.c.epoch)
+        self.assertFalse(self.c.asked)
+        spoken=[call.args[0].text for call in self.c.player.queue_frame.call_args_list]
+        self.assertFalse(any('интересует' in text for text in spoken))
+        self.assertEqual(self.s.evidence.memory.closing_reason,'callback_requested')
+
+    async def test_explicit_callback_reversal_restores_current_conversation(self):
+        self.c.started=True
+        await self.run_turn('Перезвоните ещё раз.',control='callback')
+        await self.c.new_input();self.s.evidence.turn=2;self.monitor.turn=Turn(False,number=2)
+        self.c.player.queue_frame.reset_mock()
+        await self.run_turn('Не перезванивайте, продолжим здесь. Какой автомобиль вас интересует?',
+            callback_reversal=True,control='continue',subject=True,other_questions=True)
+        self.assertIsNone(self.c.terminal_action)
+        self.assertEqual(self.s.evidence.memory.phase,'dialogue')
+        self.assertFalse(self.s.playback.finish_requested)
+        self.assertTrue(self.c.llm.request_turns)
+        self.assertNotEqual(self.c.pending_after_native[0],'close_callback')
+
+    async def test_empty_callback_renderer_closes_without_opening_or_a_new_plan_question(self):
+        self.c.started=True
+        await self.run_turn('Вы по новому звоните? Перезвоните в другой отдел.',control='callback',other_questions=True)
+        self.assertEqual(self.c.pending_after_native[0],'close_callback')
+        await self.c.fallback_done('empty-callback')
+        self.assertEqual(self.c.player.queue_frame.call_args.args[0].text,self.c.texts['callback_farewell'])
+        self.assertFalse(self.c.asked)
+        self.assertTrue(self.s.playback.finish_requested)
+
+    async def test_callback_renderer_waits_for_phone_ack_before_the_final_farewell(self):
+        self.c.started=True
+        await self.run_turn('Вы по новому звоните? Наберите ещё раз.',control='callback',other_questions=True)
+        self.c.llm.spoken_text['redial-ack']='Да, перезвоню.'
+        await self.c.fallback_done('redial-ack');await asyncio.sleep(.02)
+        self.c.player.queue_frame.assert_not_awaited()
+        self.phone_complete('redial-ack');await asyncio.sleep(.04)
+        self.assertEqual(self.c.player.queue_frame.call_args.args[0].text,self.c.texts['callback_farewell'])
+        self.assertEqual(self.s.evidence.memory.phase,'closing')
+
+    async def test_actual_transfer_after_redial_reversal_keeps_the_line_waiting(self):
+        self.c.started=True
+        await self.run_turn('Перезвоните в другой отдел.',control='callback')
+        await self.c.new_input();self.s.evidence.turn=2;self.monitor.turn=Turn(False,number=2)
+        self.c.player.queue_frame.reset_mock()
+        await self.run_turn('Оставайтесь на линии, я всё-таки соединю вас с отделом новых автомобилей.',
+            control='wait',callback_reversal=True)
+        self.assertIsNone(self.c.terminal_action)
+        self.assertEqual(self.c.line.state,'waiting_operator')
+        self.assertFalse(self.s.playback.finish_requested)
+        self.c.player.queue_frame.assert_not_awaited()
+
+    async def test_audio_repair_during_callback_ack_cannot_repeat_the_old_opening(self):
+        self.c.started=True;await self.c.speak('opening')
+        self.s.playback.generated=False;self.s.playback.synthesizing=False
+        await self.run_turn('Вы по новому звоните? Наберите ещё раз в другой отдел.',
+            control='callback',other_questions=True)
+        await self.c.new_input();self.s.evidence.turn=2;self.monitor.turn=Turn(False,number=2)
+        self.c.player.queue_frame.reset_mock()
+        await self.run_turn('Повторите, вас не слышно.',control='audio_repair')
+        self.assertEqual(self.c.player.queue_frame.call_args.args[0].text,self.c.texts['callback_farewell'])
+        self.assertEqual(self.s.evidence.memory.phase,'closing')
+
+    async def test_late_empty_callback_completion_cannot_consume_a_new_turn(self):
+        self.c.started=True
+        await self.run_turn('Вы по новому звоните? Наберите ещё раз.',control='callback',other_questions=True)
+        async def new_turn(*args,**kwargs):
+            await self.c.new_input()
+            self.c.terminal_action=None
+            self.c.pending_after_native=('advance','Новый вопрос.',self.c.epoch,[])
+            self.c.native_input_epoch=self.c.epoch
+        with patch.object(DialogueController,'fallback_done',new=AsyncMock(side_effect=new_turn)):
+            await self.c.fallback_done('old-empty-callback')
+        self.assertEqual(self.c.pending_after_native[1],'Новый вопрос.')
+        self.c.player.queue_frame.assert_not_awaited()
+        self.assertFalse(self.s.playback.finish_requested)
+
     async def test_call_1562_confirmed_visit_cannot_restart_an_unrecorded_opening(self):
         self.confirmed_booking();self.c.opening_sent=False
         await self.run_turn('Алло.',control='attention')
@@ -1652,7 +2108,7 @@ class SemanticTests(unittest.IsolatedAsyncioTestCase):
         wording={'availability':'Подскажите, Toyota RAV4 2018года ещё в продаже?'}
         with patch('dialogue_controller.prepare_questions',new=AsyncMock(return_value=wording)),patch('dialogue_controller.voice_clip',new=AsyncMock(return_value=b'\x01\x00'*1600)):
             await self.c.prepare()
-        self.assertIn('Toyota RAV4 2018',self.c.texts['opening'])
+        self.assertIn('Toyota RAV4 две тысячи восемнадцатого года',self.c.texts['opening'])
 
     async def test_explicit_subject_repetition_allows_generated_need_answer(self):
         self.s.context={'customerNeed':'Нужен Volkswagen Touareg 2019.'}

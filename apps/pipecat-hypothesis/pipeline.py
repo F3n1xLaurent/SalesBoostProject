@@ -1373,14 +1373,15 @@ class GatedRealtime(OpenAIRealtimeLLMService):
         controller=getattr(self.session,"controller",None)
         opening_ack=(controller and hasattr(controller,'ignores_opening_ack') and controller.ignores_opening_ack(evt.transcript,turn))
         opening_fragment=(controller and hasattr(controller,'ignores_opening_fragment') and controller.ignores_opening_fragment(evt.transcript,turn))
-        if opening_ack or opening_fragment:
+        plan_receipt=(controller and hasattr(controller,'ignores_plan_receipt') and controller.ignores_plan_receipt(evt.transcript,turn))
+        if opening_ack or opening_fragment or plan_receipt:
             self.session.evidence.event('user_transcript',text=evt.transcript,turn=turn.number,item_id=evt.item_id,
-                status='non_interrupting_opening_ack' if opening_ack else 'non_interrupting_opening_fragment',
+                status='non_interrupting_opening_ack' if opening_ack else 'non_interrupting_opening_fragment' if opening_fragment else 'non_interrupting_plan_receipt',
                 reply_reference=self.session.evidence.reply_references.get(turn.number))
             await self.send_client_event(events.ConversationItemDeleteEvent(item_id=evt.item_id))
-            self.session.evidence.event('opening_ack_overlap_ignored' if opening_ack else 'opening_fragment_overlap_ignored',
+            self.session.evidence.event('opening_ack_overlap_ignored' if opening_ack else 'opening_fragment_overlap_ignored' if opening_fragment else 'plan_receipt_overlap_ignored',
                 text=evt.transcript,turn=turn.number,speech_duration_ms=turn.duration_ms,
-                scope='short cue while opening audio is being sent; not answer coverage')
+                scope='short cue while question audio is being sent; not answer coverage')
             if hasattr(controller,'on_ignored_input'):await controller.on_ignored_input(turn)
             await self.dispatch_controller_input()
             return

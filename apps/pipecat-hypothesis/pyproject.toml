@@ -7,6 +7,7 @@ dependencies = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.34,<1",
   "httpx[socks]>=0.28,<1",
+  "num2words==0.5.14",
   "python-socks[asyncio]>=2.7,<3",
   "websockets>=15,<18",
 ]

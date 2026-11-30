@@ -3,6 +3,14 @@ from policy import Playback, Evidence, is_backchannel, TTS_MODELS
 
 
 class PolicyTests(unittest.TestCase):
+    def test_bare_receipts_do_not_include_actual_answers_questions_or_stop_commands(self):
+        from policy import is_receipt_only
+        for text in ('Отлично.','Понятно','Поняла, спасибо.','Хорошо, ясно.'):
+            self.assertTrue(is_receipt_only(text),text)
+        for text in ('Да.','Нет.','Да, спасибо.','Стоп.','Хорошо?','Отлично, сервисная книжка есть.',
+                     'Всё отлично с сервисной книжкой.','Хорошо, подождите.','Спасибо, до свидания.'):
+            self.assertFalse(is_receipt_only(text),text)
+
     def test_unsupported_transcript_script_preserves_short_answers_and_vehicle_names(self):
         from policy import unsupported_transcript_script
         for text in ('学校','学校。','你好！','確認','いい','这个','مرحبا','नमस्ते'):

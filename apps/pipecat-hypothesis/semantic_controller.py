@@ -16,14 +16,15 @@ from turn_meaning import interpret,review_acceptance,review_answer_coverage,revi
 from speech_ledger import SpeechLedger,fingerprint
 from customer_legend import choose_name
 from customer_grammar import customer_gender,grammar_instruction,agree_first_person
+from speech_pronunciation import normalize_speech
 from line_gate import LineGate,greeting_only,company_greeting_only,announces_transfer,name_question_only
 from breath import BreathCue
 from fragment_recovery import FragmentRecovery
 from first_contact import FirstContact
-from policy import is_introductory_greeting,is_courtesy_fragment,SUSTAINED_MS
+from policy import is_introductory_greeting,is_courtesy_fragment,is_receipt_only,SUSTAINED_MS
 from plan_context import plan_need,selected_subject,subject_scope,target_location,call_purpose,spoken_subject,catalogue_subject_fallback,omit_spoken_generation
 
-SEMANTIC_VERSION='semantic-49'
+SEMANTIC_VERSION='semantic-55'
 
 
 class SemanticController(DialogueController):
@@ -44,6 +45,8 @@ class SemanticController(DialogueController):
         self.question_replay_inflight=set();self.auto_replayed_questions=set()
         self.native_opening_response=None
         self.opening_retired=False
+        self.terminal_action=None
+        self.accident_notice=None;self.accident_notice_response=None
         self.asr_repair_task=None;self.asr_repair_key=None;self.asr_repair_wait=8.;self.asr_close_wait=12.
         self.manager_visit_hours=None;self.rejected_visit_slots=set()
         self.visit_validation_reason=None
@@ -66,6 +69,10 @@ class SemanticController(DialogueController):
         self.clips['seller_permission_ack']=await voice_clip(self.s,self.texts['seller_permission_ack'])
         self.texts['unanswered_clarify']='Уточню свой вопрос.'
         self.clips['unanswered_clarify']=await voice_clip(self.s,self.texts['unanswered_clarify'])
+        self.texts['accident_notice']='Спасибо, что предупредили про ДТП.'
+        self.texts['accident_visit_farewell']='Спасибо, что предупредили про ДТП. Подробности уточню при осмотре. До встречи!'
+        for key in ('accident_notice','accident_visit_farewell'):
+            self.clips[key]=await voice_clip(self.s,self.texts[key])
         city=target_location(self.s).get('city')
         if city:
             self.texts['target_city']='Я обращаюсь в город '+city+'.'
@@ -89,6 +96,8 @@ class SemanticController(DialogueController):
         return {**super().snapshot(),'understanding':SEMANTIC_VERSION,'last_meaning':self.last_meaning,
                 'opening_pending':self.needs_opening(),
                 'opening_retired':self.opening_retired,
+                'terminal_action':self.terminal_action,
+                'accident_notice':self.accident_notice,'accident_notice_response':self.accident_notice_response,
                 'semantic_failures':self.semantic_failures,'speech_ledger':self.speech.queued,
                 'line':self.line.snapshot(),
                 'thinking_delay_ms':max(self.thinking.delay_ms,self.thinking.semantic_delay_ms),
@@ -105,12 +114,16 @@ class SemanticController(DialogueController):
     def needs_opening(self):
         # Starting a native answer is not the same as introducing the purpose
         # and asking availability. Preserve this obligation across interruption.
-        return not (self.opening_retired or self.visit_confirmed or self.opening_sent) and self.opening_topic not in self.answers
+        return not (self.terminal_action or self.opening_retired or self.visit_confirmed or self.opening_sent) and self.opening_topic not in self.answers
+
+    def accident_notice_pending(self):
+        return bool(self.accident_notice and not self.accident_notice_response)
 
     def retired_opening(self,row):
         # Booking is a dialogue milestone, not proof that availability was
         # answered. Retire the initial question without inventing that fact.
-        return row.get('topic')==self.opening_topic and (self.opening_retired or self.visit_confirmed)
+        return (row.get('topic')==self.opening_topic and not getattr(self,'explicit_call_opening',False)
+            and (self.opening_retired or self.visit_confirmed))
 
     def unasked(self):
         return [row for row in super().unasked() if not self.retired_opening({'topic':row['key']})]
@@ -136,6 +149,15 @@ class SemanticController(DialogueController):
     def ignores_opening_fragment(self,text,turn):
         return self.early_opening_overlap(turn) and is_courtesy_fragment(text)
 
+    def ignores_plan_receipt(self,text,turn):
+        question=turn.question or {}
+        required={row['key'] for row in self.s.evidence.memory.topics.required}
+        return bool(turn.overlap and not turn.interrupted and 0<=turn.duration_ms<SUSTAINED_MS
+            and question.get('kind')=='plan' and question.get('topic') in required
+            and question.get('response_id') and getattr(turn,'question_audio_sending',False)
+            and not self.s.evidence.delivery.response(question['response_id'])['interrupted']
+            and is_receipt_only(text))
+
     def question_history(self):
         rows=[];seen=set()
         for known in self.native_questions.known_questions():
@@ -154,6 +176,7 @@ class SemanticController(DialogueController):
         return rows
 
     def unfinished_question(self):
+        if self.terminal_action:return None
         return next((r for r in self.question_history() if r['topic'] and r['interrupted']
             and not r['answered'] and not self.retired_opening(r)),None)
 
@@ -209,6 +232,7 @@ class SemanticController(DialogueController):
         return bool(native and any(label and len(label.split())>=2 and fingerprint(label) in fingerprint(native['text']) for label in labels))
 
     async def replay_question(self,identity,keys=(),explicit=True,repair=False,clarify=False):
+        if self.terminal_action:return
         row=next((r for r in self.question_history() if r['id']==identity),None)
         if not row or identity in self.question_replay_inflight:return
         if self.retired_opening(row) and (not explicit or clarify):return
@@ -221,6 +245,7 @@ class SemanticController(DialogueController):
                     or k=='identity_ack' and self.identity_confirmation_requested]
             if clarify:prefix.append('unanswered_clarify')
             clip_key=('opening_body' if row['topic']==self.opening_topic and row['interrupted'] else row['topic'])
+            if row['topic']==self.opening_topic and getattr(self,'explicit_call_opening',False):clip_key='opening_followup'
             if row['topic']==self.opening_topic and self.native_introduced_subject():clip_key='opening_followup'
             question=self.texts.get(clip_key,row['text']);shortened=False
             # After answering an interruption, resume the question without
@@ -283,6 +308,9 @@ class SemanticController(DialogueController):
         agreed=agree_first_person(text,customer_gender(self.s.prompt))
         if agreed!=text:self.s.evidence.event('semantic_customer_grammar_adjusted',response_id=response_id,original=text,text=agreed)
         text=agreed
+        pronounced=normalize_speech(text)
+        if pronounced!=text:self.s.evidence.event('semantic_speech_wording_adjusted',response_id=response_id,original=text,text=pronounced)
+        text=pronounced
         value=fingerprint(text)
         if len(value.split())>=8 and value in fingerprint(self.latest_input):
             self.s.evidence.event('native_echo_blocked',response_id=response_id,text=text)
@@ -326,6 +354,10 @@ class SemanticController(DialogueController):
         if not self.line.can_speak:
             self.s.evidence.event('line_speech_blocked',source='controller',kind=kind)
             return None
+        if key is None and text:
+            pronounced=normalize_speech(text)
+            if pronounced!=text:
+                text=pronounced;pcm=None
         if kind=='backchannel':return await super().speak(key,text,kind,mirror,closing,pcm,question_key,retry_of)
         original=self.texts[key] if key else text
         owner='speech-'+uuid4().hex
@@ -356,6 +388,10 @@ class SemanticController(DialogueController):
             if identifier:
                 self.speech.commit(owner,identifier)
                 if opening:self.opening_sent=True
+                if self.accident_notice_pending() and self.texts['accident_notice'] in original:
+                    self.accident_notice_response=identifier
+                    self.s.evidence.event('semantic_accident_notice_queued',response_id=identifier,
+                        source=self.accident_notice,scope='queued reaction; phone delivery is tracked separately')
             if identifier and repeat_reason:self.s.evidence.event('speech_repeat_authorized',response_id=identifier,reason=repeat_reason)
             return identifier
         finally:self.speech.release(owner)
@@ -367,6 +403,7 @@ class SemanticController(DialogueController):
             'requested_answers':self.requested_answers,'manager_utterance':self.latest_input,
             'confirmation_requested':bool((self.last_meaning or {}).get('confirmation_request')),
             'manager_permission_request':(self.last_meaning or {}).get('seller_permission','none'),
+            'terminal_action':self.terminal_action,
             'reply_focus':(self.last_meaning or {}).get('reply_focus','other'),
             'manager_questions':(self.last_meaning or {}).get('buyer_question_parts',[]),
             'SCENARIO_SCOPE':subject_scope(self.s),
@@ -854,6 +891,23 @@ class SemanticController(DialogueController):
             self.s.evidence.memory.user(text,turn)
         self.latest_input=text;self.waiting=False
         m=self.s.evidence.memory
+        source=(previous_native[3] if previous_native and len(previous_native)>3 else
+            previous_continuation['batch'] if previous_continuation else [])
+        old_parts=batch[:-1]
+        pending_opening=self.unfinished_question()
+        if (re.fullmatch(r'(?:алло|вас не слышно|вы меня слышите|слышно меня)',normalized(current))
+                and old_parts and source and all(row in source for row in old_parts)
+                and (self.last_meaning or {}).get('subject')
+                and not any((self.last_meaning or {}).get(key) for key in ('name','name_confirmation','other_questions'))
+                and (self.needs_opening() or pending_opening and pending_opening['topic']==self.opening_topic)):
+            # A new "hello?" repairs delivery of the pending introduction. It
+            # must not reclassify the already handled employee greeting as a
+            # fresh request for our purpose and generate that introduction again.
+            # The controller still restores the one undelivered opening topic.
+            text=current;self.latest_input=text
+            self.pending_after_native=None;previous_native=None;previous_continuation=None
+            self.s.evidence.event('semantic_intro_delivery_repair',source_turn=turn,
+                previous_turns=[row['turn'] for row in old_parts])
         self.observe_visit_hours(text,turn)
         # Save an unambiguous reply to our exact proposal before another ASR
         # fragment cancels the pending interpretation task.
@@ -890,6 +944,21 @@ class SemanticController(DialogueController):
         if epoch!=self.epoch or self.unavailable():
             self.s.evidence.event('semantic_stale_discarded',source_turn=turn);return
         if self.defer_while_manager_speaks():return
+        if self.terminal_action and meaning.get('callback_reversal'):
+            self.terminal_action=None
+            self.closing_suspended=False;self.closing_target=None;self.closing_ack_sent=False
+            self.pending_after_native=None;previous_native=None;previous_continuation=None
+            self.s.playback.finish_requested=False;self.s.finish_response_id=None
+            m.phase='dialogue';m.closing_reason=None
+            meaning['control']='wait' if meaning['control']=='wait' or route=='human_hold' else 'continue'
+            meaning['listening_ready']=True
+            self.s.evidence.event('semantic_callback_reversed',source_turn=turn)
+        elif meaning['control']=='callback':
+            # Persist the terminal decision before rendering its acknowledgment.
+            # Intervening STT/name/connection checks may cancel continuations,
+            # but they must not resurrect the interrupted business opening.
+            self.terminal_action='close_callback'
+            self.s.evidence.event('semantic_terminal_intent',source_turn=turn,action=self.terminal_action)
         if meaning.get('location_only') and meaning['control'] not in ('wait','goodbye','decline','callback'):
             # A broad classification sees the configured city and can confuse
             # "как обращаться" (name) with "куда обращаетесь" (branch).
@@ -981,7 +1050,10 @@ class SemanticController(DialogueController):
             meaning['control']='continue'
             self.s.evidence.event('semantic_complete_confirmation',topic=reference['topic'],evidence=text)
         self.last_meaning=meaning;self.semantic_failures=0
-        substantive=bool(permission!='none' or meaning.get('question_recall') or meaning['name'] or meaning.get('name_confirmation') or meaning.get('visit_request')=='details'
+        if meaning.get('accident_disclosure') and meaning['control'] not in ('wait','fragment') and not self.accident_notice:
+            self.accident_notice={'quote':text,'turn':turn,'scope':'seller disclosure; not a verified vehicle history'}
+            self.s.evidence.event('semantic_accident_disclosure_received',source=self.accident_notice)
+        substantive=bool(self.accident_notice_pending() or permission!='none' or meaning.get('question_recall') or meaning['name'] or meaning.get('name_confirmation') or meaning.get('visit_request')=='details'
             or meaning['subject'] or meaning['other_questions'] or meaning['next_question']
             or meaning['visit'] in ('offer','change','cancel','conditional','accept')
             or any(v in ('answered','unknown') for v in meaning['coverage'].values()))
@@ -1169,6 +1241,12 @@ class SemanticController(DialogueController):
                 if identifier:self.continue_after_playback(identifier,'advance',text,epoch,batch)
                 return
             if supplied or response_seen:self.pending_answer_keys.insert(0,'receipt_0')
+        if control=='audio_repair' and self.terminal_action:
+            # The last cached clip may still be the business opening while
+            # the callback acknowledgment is being generated. Repeat the
+            # terminal response, never that obsolete question.
+            await self.perform(self.terminal_action,text,epoch)
+            return
         if control=='audio_repair' and not recall:
             if self.needs_opening():
                 self.current=self.opening_topic;self.started=True
@@ -1263,7 +1341,7 @@ class SemanticController(DialogueController):
             self.current=self.opening_topic
             self.pending_answer_keys=[]
             await self.speak('named_opening' if meaning['name'] else 'opening');return
-        if not action and self.visit_confirmed and control=='continue':action='advance'
+        if not action and control=='continue' and (self.visit_confirmed or self.accident_notice_pending()):action='advance'
         if (meaning.get('contextual_reply') and not action and not self.pending_answer_keys
                 and not affirmative(text)):
             self.s.evidence.event('semantic_contextual_reply',source_turn=turn,
@@ -1292,6 +1370,9 @@ class SemanticController(DialogueController):
 
     async def perform(self,action,text,epoch):
         if epoch!=self.epoch or self.unavailable():return
+        if action=='close_callback':self.terminal_action=action
+        if self.terminal_action and not (action and action.startswith('close_')):
+            action=self.terminal_action
         self.s.evidence.event('semantic_action',action=action,requested_answers=list(self.pending_answer_keys),
             visit_confirmed=self.visit_confirmed,unasked_required=self.unasked())
         keys=self.pending_answer_keys;self.pending_answer_keys=[]
@@ -1394,6 +1475,7 @@ class SemanticController(DialogueController):
             await self.native_answer(text,None,epoch,clarify=True)
             return
         if action=='advance':
+            if self.accident_notice_pending() and 'accident_notice' not in keys:keys.append('accident_notice')
             remaining=self.unasked()
             if self.visit_confirmed or not m.visit_pending:
                 unfinished=self.unfinished_question()
@@ -1402,7 +1484,7 @@ class SemanticController(DialogueController):
                     authorized=(not self.last_meaning or self.visit_confirmed
                         or self.continuation_resume_epoch==epoch
                         or intent.get('control') in ('attention','audio_repair')
-                        or any(intent.get(key) for key in ('listening_ready','name','subject','other_questions','question_recall'))
+                        or any(intent.get(key) for key in ('listening_ready','name','subject','other_questions','question_recall','accident_disclosure'))
                         or intent.get('next_question') and intent.get('plan_permission',True))
                     if not authorized:
                         identifier=await self.prepared(keys) if keys else None
@@ -1439,7 +1521,11 @@ class SemanticController(DialogueController):
             if self.visit_confirmed and not remaining and all(k in m.facts for k in ('visit_day','visit_time')):
                 result=m.prepare_close('visit_agreed')
                 if result['ok']:
-                    await self.prepared(keys+['visit_farewell'],closing=True);return
+                    if self.accident_notice_pending():
+                        keys=[key for key in keys if key!='accident_notice']
+                        await self.prepared(keys+['accident_visit_farewell'],closing=True)
+                    else:await self.prepared(keys+['visit_farewell'],closing=True)
+                    return
             if not remaining and self.visit.offered:
                 # Keep the exact proposal while waiting for its answer. A
                 # generic "when can I come?" would erase the conversational link.
@@ -1503,6 +1589,7 @@ class SemanticController(DialogueController):
                 attempt=self.visit_attempts[signature])
 
     async def native_answer(self,text,after,epoch,clarify=False):
+        if self.terminal_action:after=self.terminal_action;clarify=False
         self.legend_question=text if not clarify else None
         self.started=True
         self.native_question_policy='clarification' if clarify else 'answer_only'
@@ -1563,6 +1650,8 @@ class SemanticController(DialogueController):
             self.fallback_goal+='\nСЕЙЧАС уточняют выбранную марку/модель или характеристику. Назови запрошенное, используя краткое название из SCENARIO_SCOPE.spoken_subject; если также спрашивают желаемые опции, ответь и на них. Если модель нигде не задана, прямо сообщи, что ещё не выбрал, и назови потребность без собственного вопроса. Не читай римское поколение вроде «, I».'
         elif focus=='preferences':
             self.fallback_goal+='\nСЕЙЧАС спрашивают, какие свойства и опции важны тебе как покупателю. Назови предпочтения из потребности и легенды. Это не просьба перечислить комплектацию выбранной машины; не приписывай ей неизвестные опции.'
+        if self.terminal_action:
+            self.fallback_goal+='\nТекущий звонок завершается по просьбе перезвонить. Ответь только на действительно заданные сейчас уточнения и коротко подтверди договорённость. Не повторяй вступление, не возвращайся к вопросам плана и не предлагай визит. Прощание добавит контроллер после воспроизведения ответа.'
         self.native_input_epoch=epoch
         self.pending_after_native=(after,text,epoch,list(self.active_batch or []))
         self.s.evidence.event('semantic_native_requested',after_playback=after,requested_answers=list(self.requested_answers))
@@ -1572,7 +1661,13 @@ class SemanticController(DialogueController):
         await self.llm.send_client_event(events.ResponseCreateEvent())
 
     async def fallback_done(self,response_id):
+        epoch=self.epoch;terminal_action=self.terminal_action
         statement=self.llm.spoken_text.get(response_id,'').strip()
+        pending=getattr(self,'pending_after_native',None)
+        terminal_empty=(self.terminal_action and not statement and pending and pending[2]==self.epoch
+            and getattr(self,'native_input_epoch',None)==self.epoch
+            and not self.s.evidence.delivery.response(response_id)['interrupted'])
+        if terminal_empty:self.fallback_empty_recovered=True
         if statement and getattr(self,'legend_question',None) and not any(row['response_id']==response_id for row in self.customer_legend):
             self.customer_legend.append({'response_id':response_id,'question':self.legend_question,'text':statement,'scope':'fictional customer statements; not verified seller facts'})
             self.s.evidence.event('customer_legend_statement',response_id=response_id,text=statement)
@@ -1580,6 +1675,11 @@ class SemanticController(DialogueController):
             and e.get('response_id')==response_id for e in self.s.evidence.events)
         if blocked:self.fallback_empty_recovered=True
         await super().fallback_done(response_id)
+        if epoch!=self.epoch or terminal_action and self.terminal_action!=terminal_action:return
+        if terminal_empty:
+            self.pending_after_native=None
+            await self.perform(terminal_action,pending[1],epoch)
+            return
         if blocked:
             self.pending_after_native=None;self.waiting=True;self.thinking.cancel('native_repeat_blocked')
             self.s.evidence.event('controller_wait',reason='native_repeat_blocked')

@@ -14,6 +14,10 @@ from turn_meaning import interpret,review_answer_coverage,MODEL
 RUST='На машине рыжики есть?'
 DRIVE='В вашем салоне есть тест-драйв для пробежных авто?'
 CASES=[
+    ('service_praise','У автомобиля есть сервисная книжка?',True,'Отлично.','unanswered'),
+    ('service_praise_indirect','У автомобиля есть сервисная книжка?',False,'Отлично.','unanswered'),
+    ('service_explicit','У автомобиля есть сервисная книжка?',True,'Да, сервисная книжка есть, все ТО вовремя.','answered'),
+    ('service_unknown','У автомобиля есть сервисная книжка?',True,'Пока не могу сказать, есть ли сервисная книжка.','unknown'),
     ('rust_compound',RUST,True,'Рыжиков нет, подскажите, пожалуйста, сейчас на каком автомобиле ездите?','answered'),
     ('rust_fragmented',RUST,True,'Подскажите, пожалуйста, Рыжиков нет, сейчас на каком-то автомобиле Перемещается?','answered'),
     ('rust_explicit',RUST,True,'Нет, рыжиков нет.','answered'),

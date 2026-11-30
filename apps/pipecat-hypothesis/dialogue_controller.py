@@ -21,6 +21,7 @@ from native_questions import NativeQuestionGate
 from thinking_pause import ThinkingPause
 from plan_context import plan_need,subject_scope,call_purpose,spoken_subject,shorten_subject_mentions
 from customer_grammar import customer_gender,grammar_instruction,agree_first_person
+from speech_pronunciation import normalize_speech
 
 
 def normalized(text):
@@ -138,6 +139,19 @@ class DialogueController:
             self.texts['opening']='Здравствуйте! '+first
             self.texts['visit']='Когда можно записаться на обслуживание?' if call_purpose(self.s)=='service' else 'Когда можно подъехать по моему вопросу?'
             if subject:self.texts['subject']=('Звоню по обслуживанию. Автомобиль — '+subject+'.') if call_purpose(self.s)=='service' else 'Автомобиль — '+subject+'.'
+        explicit_call_opening=(getattr(self.s,'dialogue_mode',None)=='semantic' and call_purpose(self.s)=='purchase'
+            and re.match(r'^\s*(?:я\s+)?звоню\s+(?:по|насч[её]т)\b',questions[0]['question'],re.I))
+        self.explicit_call_opening=bool(explicit_call_opening)
+        if explicit_call_opening:
+            # A script can already contain its opening and first real question
+            # in one mandatory topic. Ask that topic once, under its own ID,
+            # rather than adding a generic availability question before it.
+            self.opening_topic=questions[0]['key']
+            first=self.texts[self.opening_topic]
+            first=re.sub(r'^(?:(?:ещ[её] )?подскажите|скажите)[,\s]+(?:пожалуйста[,\s]+)?(?=(?:я\s+)?звоню\b)','',first,flags=re.I)
+            first=re.sub(r'^(?:здравствуйте|добрый (?:день|вечер)|привет)[!.,\s]*','',first,flags=re.I)
+            self.texts['opening']='Здравствуйте! '+first
+            self.s.evidence.event('controller_script_opening_selected',topic=self.opening_topic)
         # A mandatory topic may be an affirmative request, not a punctuated
         # question. Keep its service/other purpose and ask a neutral clarification.
         if not re.findall(r'[^.!?]*\?',self.texts['opening']):
@@ -157,9 +171,19 @@ class DialogueController:
             # the availability question remains; don't restart the introduction.
             opening_questions=re.findall(r'[^.!?]*\?',self.texts['opening'])
             self.texts['opening_followup']=opening_questions[-1].strip() if opening_questions else self.texts['opening_body']
+            if explicit_call_opening:
+                # Keep the full model/trim/price/conditions when the generated
+                # reply has already explained why we called. Only remove the
+                # introductory speech act, never the factual anchors.
+                followup=re.sub(r'^(?:я\s+)?звоню\s+','',self.texts['opening_body'],flags=re.I)
+                self.texts['opening_followup']=followup[:1].upper()+followup[1:]
+                self.texts[self.opening_topic]=self.texts['opening_followup']
+                self.texts['name_then_first']=self.texts['name']+' '+self.texts[self.opening_topic]
             composites={'named_opening':['greeting','name','opening_body'],
                         'name_then_first':['name',questions[0]['key']]}
         self.texts={key:agree_first_person(text,gender) for key,text in self.texts.items()}
+        if getattr(self.s,'dialogue_mode',None)=='semantic':
+            self.texts={key:normalize_speech(text) for key,text in self.texts.items()}
         if not self.s.backchannel:
             self.texts={k:v for k,v in self.texts.items() if k!='bc_listen' and not k.startswith('think_')}
         self.clips={}
@@ -781,6 +805,7 @@ class DialogueController:
         return True
 
     async def fallback_done(self,response_id):
+        epoch=self.epoch
         if not self.thinking.current:await self.stop_backchannel()
         spoken=self.llm.spoken_text.get(response_id,"")
         guard=getattr(self.llm,"speech_filters",{}).get(response_id)
@@ -796,6 +821,7 @@ class DialogueController:
                 self.llm.response_items[response_id].add(item.id)
                 await self.llm.send_client_event(events.ConversationItemCreateEvent(item=item))
             self.s.evidence.event("controller_filtered_history_repaired",response_id=response_id,spoken_text=spoken)
+        if epoch!=self.epoch:return
         if spoken.strip():self.last_clip={'text':spoken,'pcm':None,'response_id':response_id,'question':self.last_question}
         if guard and getattr(guard,'booking_removed',False) and not self.pending() and getattr(self.s,'dialogue_mode',None)!='semantic':
             await self.ask_visit(self.visit.proposal())

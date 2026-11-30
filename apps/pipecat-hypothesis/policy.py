@@ -36,6 +36,13 @@ def is_backchannel(text: str, duration_ms: float) -> bool:
             and (len(words)>1 or words[0]!="да"))
 
 
+def is_receipt_only(text: str) -> bool:
+    """A bare receipt acknowledges listening; it states no property of a car."""
+    if '?' in text:return False
+    words=re.findall(r'\w+',text.casefold())
+    return bool(0<len(words)<=4 and set(words)<={'отлично','понятно','ясно','понял','поняла','хорошо','спасибо'})
+
+
 def is_introductory_greeting(text: str, duration_ms: float, name: str = '') -> bool:
     if not 0 <= duration_ms < SUSTAINED_MS:return False
     value=' '.join(re.findall(r'[\w]+',text.casefold(),flags=re.UNICODE))
