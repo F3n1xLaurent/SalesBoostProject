@@ -613,7 +613,7 @@ class SemanticTests(unittest.IsolatedAsyncioTestCase):
         self.c.player.queue_frame.assert_not_awaited()
         self.assertFalse(self.c.unanswered_clarifications)
 
-    async def test_unanswered_clarification_waits_until_our_answer_to_manager_is_heard(self):
+    async def test_unanswered_clarification_waits_for_the_manager_after_our_answer_is_heard(self):
         self.c.started=True;topic=self.keys[0]
         await self.c.speak(topic);self.phone_complete(self.c.last_question['response_id'])
         self.s.evidence.turn=2;self.c.player.queue_frame.reset_mock()
@@ -623,6 +623,10 @@ class SemanticTests(unittest.IsolatedAsyncioTestCase):
         await self.c.fallback_done('personal-answer');await asyncio.sleep(.03)
         self.c.player.queue_frame.assert_not_awaited()
         self.phone_complete('personal-answer');await asyncio.sleep(.04)
+        self.c.player.queue_frame.assert_not_awaited()
+        self.assertFalse(self.c.unanswered_clarifications)
+        await self.c.new_input();self.s.evidence.turn=3
+        await self.run_turn('Что ещё хотите уточнить?',next_question=True,plan_permission=True)
         self.assertIn(self.c.texts[topic],self.c.player.queue_frame.call_args.args[0].text)
         self.assertIn('plan:'+topic,self.c.unanswered_clarifications)
 

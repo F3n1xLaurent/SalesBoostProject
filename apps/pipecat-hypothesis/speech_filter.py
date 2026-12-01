@@ -19,11 +19,19 @@ class SpeechFilter:
         self.buffer += text
         output = ""
         while self.buffer:
-            boundary = re.search(r"[.!?\n]", self.buffer)
+            boundary = re.search(r"[.!?…\n]", self.buffer)
             if not boundary and not final and (self.controller or len(self.buffer) < 200):
                 break
             size = boundary.end() if boundary else len(self.buffer)
             sentence, self.buffer = self.buffer[:size], self.buffer[size:]
+            if self.controller:
+                words=' '.join(re.findall(r'\w+',sentence.casefold()))
+                # Withhold literal question starters without a requested fact.
+                # Bare "Можно." remains a valid answer granting permission.
+                stub=re.fullmatch(r'(?:(?:а|и|ещ[её]) )?(?:(?:скажите|подскажите|уточните)(?: пожалуйста)?(?: можно(?: ли)?)?|можно ли)',words)
+                if not words or stub:
+                    self.removed.append(sentence)
+                    continue
             marker = re.fullmatch(r"\s*[\[(]?\s*(?:молчание|тишина|пауза|silence)\s*[\])]?\s*[.!]?\s*", sentence, re.I)
             narration = re.search(r"у меня задача|сейчас уточню следующий|следующий важный момент|давайте подумаем над визитом|(?:сейчас|я).{0,70}(?:зафиксирую|завершу разговор|передам.{0,30}завершени)", sentence, re.I)
             narration = narration or re.search(r"перейду к (?:главному|следующему) вопросу|следующий вопрос (?:про|о)\b", sentence, re.I)

@@ -334,7 +334,8 @@ class VoxSerializer(FrameSerializer):
                     e.memory.topics.heard(spoken, e.memory.name)
                     if "?" in spoken:
                         e.memory.open_question = {"response_id": response_id, "text": spoken, "scope": "last phone-confirmed question; may already have a reply"}
-                    e.event("response_phone_confirmed", response_id=response_id, memory=e.memory.snapshot(), simulation=bool(getattr(self.session, "is_simulation", False)))
+                    e.event("response_phone_confirmed", response_id=response_id, text=spoken,
+                        memory=e.memory.snapshot(), simulation=bool(getattr(self.session, "is_simulation", False)))
                 e.event("playback_ended", tag=tag, turn=turn)
                 if not backchannel:e.last_playback_end_ms = (e.clock() - e.started) * 1000
                 if self.tag_responses.get(tag) and not backchannel:
@@ -373,7 +374,8 @@ class TurnMonitor(FrameProcessor):
         self.segment_start = None
         self.timer = None
         self.interrupt = None
-        self.interruption_ms = getattr(session, "interruption_ms", SUSTAINED_MS)
+        from policy import sustained_interruption_ms
+        self.interruption_ms = sustained_interruption_ms(session)
 
     def cancel_timer(self):
         if self.timer:
@@ -421,7 +423,7 @@ class TurnMonitor(FrameProcessor):
                         question_audio_sending=self.turn.question_audio_sending)
                 # UserStarted may precede the originating VAD frame downstream.
                 if self.turn.overlap:
-                    e.event("barge_in_candidate")
+                    e.event("barge_in_candidate",sustained_interruption_ms=self.interruption_ms)
                     if self.segment_start is not None:
                         self.cancel_timer()
                         self.timer = asyncio.create_task(self.sustained())
@@ -1392,6 +1394,16 @@ class GatedRealtime(OpenAIRealtimeLLMService):
             self.session.evidence.event('opening_greeting_overlap_ignored',text=evt.transcript,turn=turn.number,
                 speech_duration_ms=turn.duration_ms)
             if hasattr(controller,'on_ignored_input'):await controller.on_ignored_input(turn)
+            await self.dispatch_controller_input()
+            return
+        if (controller and hasattr(controller,'ignores_audio_handoff_cue')
+                and controller.ignores_audio_handoff_cue(evt.transcript,turn)):
+            self.session.evidence.event('user_transcript',text=evt.transcript,turn=turn.number,item_id=evt.item_id,
+                status='non_interrupting_audio_handoff',reply_reference=self.session.evidence.reply_references.get(turn.number))
+            await self.send_client_event(events.ConversationItemDeleteEvent(item_id=evt.item_id))
+            self.session.evidence.event('audio_handoff_overlap_ignored',text=evt.transcript,turn=turn.number,
+                speech_duration_ms=turn.duration_ms)
+            await controller.on_ignored_input(turn)
             await self.dispatch_controller_input()
             return
         if (controller and turn.overlap and not turn.interrupted

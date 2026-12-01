@@ -15,7 +15,7 @@ TERMINAL={'disconnected','failed','busy','no_answer','cancelled'}
 def snapshot(s):
     events=s.evidence.events
     dialogue=getattr(s.evidence,'dialogue_events',events)
-    heard={e.get('response_id') for e in dialogue if e['event']=='response_phone_confirmed'}
+    heard={e.get('response_id'):e for e in dialogue if e['event']=='response_phone_confirmed'}
     turns={}
     for e in dialogue:
         if e['event']=='user_transcript' and e.get('text','').strip():
@@ -23,8 +23,11 @@ def snapshot(s):
             turns[key]={'role':'manager','text':e['text'].strip(),'seq':e['seq']}
         elif e['event']=='assistant_response' and e.get('response_id') in heard:
             identifier=e['response_id'];message=s.evidence.messages.get(identifier,e)
-            text=message.get('spoken_text',message.get('text','')).strip()
-            if text:turns[('assistant',identifier)]={'role':'client','text':text,'seq':e['seq']}
+            # Freeze the text at telephone confirmation. A later model event
+            # for the same response must not extend it with an unplayed tail.
+            text=heard[identifier].get('text',message.get('spoken_text',message.get('text',''))).strip()
+            key=('assistant',identifier)
+            if text:turns[key]={'role':'client','text':text,'seq':turns.get(key,{}).get('seq',e['seq'])}
     connected=getattr(s,'production_connected_at',None)
     ended=getattr(s,'production_ended_at',None)
     metrics=[{k:v for k,v in e.items() if k in ('event','turn','latency_ms','response_id')}
@@ -38,7 +41,8 @@ def snapshot(s):
         'lineState':getattr(getattr(getattr(s,'controller',None),'line',None),'state',None),
         'lineTerminalReason':getattr(s,'line_terminal_reason',None),
         'transcript':[{k:r[k] for k in ('role','text')} for r in sorted(turns.values(),key=lambda r:r['seq'])],
-        'profile':{**PROFILE,'voiceId':s.voice_id,'model':'gpt-realtime-2.1'},'metrics':metrics,
+        'profile':{**PROFILE,'voiceId':s.voice_id,'model':'gpt-realtime-2.1',
+            'semanticVersion':getattr(getattr(s,'controller',None),'version',None)},'metrics':metrics,
         'usage':[e for e in events if e['event'] in ('pipecat_metric','tts_text_sent')],
         'callState':s.evidence.memory.snapshot()}
 

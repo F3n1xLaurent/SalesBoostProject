@@ -12,6 +12,23 @@ OPENAI_PROVIDERS = ("openai", "openai_mini")
 PROVIDERS = {"openai": "gpt-realtime-2.1", "openai_mini": "gpt-realtime-2.1-mini", "gemini": "gemini-3.8-flash", "gemini_proxyapi": "gemini-3.8-flash"}
 REALTIME_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 SUSTAINED_MS = 850
+SEMANTIC_HANDOFF_MS = 1600
+
+
+def sustained_interruption_ms(session):
+    configured=getattr(session,'interruption_ms',SUSTAINED_MS)
+    # A short handoff/apology can take longer than 850 ms. Semantic calls
+    # first allow it to finish; stop commands still use the transcript path.
+    return max(configured,SEMANTIC_HANDOFF_MS) if getattr(session,'dialogue_mode',None)=='semantic' else configured
+
+
+def is_audio_handoff_cue(text: str, duration_ms: float) -> bool:
+    """Only a complete, brief invitation to continue, with no extra request."""
+    if not 0<=duration_ms<SEMANTIC_HANDOFF_MS:return False
+    value=' '.join(re.findall(r'\w+',text.casefold()))
+    return bool(re.fullmatch(r'(?:алло|hello|hallo|(?:да )?(?:продолжайте|говорите)(?: пожалуйста)?'
+        r'|(?:я )?(?:вас )?слушаю(?: вас)?|(?:извините|простите)(?: пожалуйста)?(?: что)? перебил[а]?'
+        r'|(?:так )?(?:давайте )?(?:отличный|хороший) вопрос)',value))
 
 
 def realtime_transcription_config(model=REALTIME_TRANSCRIPTION_MODEL):

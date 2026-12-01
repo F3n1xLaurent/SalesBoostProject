@@ -206,6 +206,18 @@ class NativeQuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.release(' курьера?', final=False), [' Можно отследить курьера?'])
         self.gate.classify.assert_awaited_once()
 
+    async def test_unfinished_courtesy_question_prefix_never_reaches_tts(self):
+        for index, text in enumerate(('Скажите, пожалуйста, можно...', 'Подскажите, пожалуйста…', 'Можно ли')):
+            self.assertEqual(await self.release(text, response_id='prefix-'+str(index)), [])
+        self.gate.classify.assert_not_awaited()
+
+    async def test_complete_question_after_a_withheld_prefix_still_reaches_tts(self):
+        self.assertEqual(await self.release('Скажите, пожалуйста, можно', final=False), [])
+        self.assertEqual(await self.release(' получить отчёт?', final=True), ['Скажите, пожалуйста, можно получить отчёт?'])
+
+    async def test_short_permission_answer_is_preserved(self):
+        self.assertEqual(await self.release('Можно.'), ['Можно.'])
+
     async def test_new_user_turn_during_validation_discards_question_and_stale_suffix(self):
         async def classify(*_):
             await self.c.new_input()

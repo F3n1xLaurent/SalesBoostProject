@@ -116,6 +116,14 @@ class ProductionTests(unittest.TestCase):
         s.evidence.event('response_phone_confirmed',response_id='heard')
         self.assertEqual(snapshot(s)['transcript'],[{'role':'manager','text':'Здравствуйте'},{'role':'client','text':'Озвучено'}])
 
+    def test_confirmed_transcript_is_not_extended_by_later_unplayed_generation(self):
+        self.prepare();s=service.sessions[self.identifier]
+        s.evidence.assistant('answer','Для себя.')
+        s.evidence.event('response_phone_confirmed',response_id='answer',text='Для себя.')
+        s.evidence.assistant('answer','Для себя. Ещё длинная фраза, которая не прозвучала.')
+        s.evidence.messages['answer']['spoken_text']='Для себя. Ещё длинная фраза, которая не прозвучала.'
+        self.assertEqual(snapshot(s)['transcript'],[{'role':'client','text':'Для себя.'}])
+
     def test_full_transcript_survives_more_than_a_thousand_technical_events(self):
         self.prepare();s=service.sessions[self.identifier]
         s.evidence.event('user_transcript',text='Начало разговора',turn=1,item_id='first')

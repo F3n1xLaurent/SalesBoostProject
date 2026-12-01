@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, StrictBool
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
-from policy import OPENAI_PROVIDERS, Evidence, Playback, PROVIDERS, TTS_MODELS, REALTIME_TRANSCRIPTION_MODEL, realtime_transcription_config
+from policy import OPENAI_PROVIDERS, Evidence, Playback, PROVIDERS, TTS_MODELS, REALTIME_TRANSCRIPTION_MODEL, realtime_transcription_config, sustained_interruption_ms
 from network import preflight_get, elevenlabs_http_options, elevenlabs_proxy, voximplant_http_options
 from diagnostics import TraceArchive, trace_id, transcript, ACTIVE, utc_now
 from conversation import ConversationMemory
@@ -293,9 +293,9 @@ class Session:
                 "trimIdleAudio": self.trim_idle_audio if self.provider in OPENAI_PROVIDERS else None,
                 "pipecatCommit": "7cf75afc37f321ecce1822901351bc5fdc372e0b", "inputSampleRate": 16000,
                 "outputSampleRate": 16000, "vadStartMs": 100, "vadStopMs": 200, "smartTurnStopMs": 1500,
-                "sustainedInterruptionMs": self.interruption_ms, "speechMode": self.speech_mode,
+                "sustainedInterruptionMs": sustained_interruption_ms(self), "speechMode": self.speech_mode,
                 "dialogueMode": self.dialogue_mode,"backchannel": self.backchannel,"breathExperiment":breath_enabled(),
-                "promptRevision": "semantic-20" if self.dialogue_mode=="semantic" else "controller-13" if self.dialogue_mode=="controller" else self.prompt_mode, "nativeTts": False, "openaiServerVad": False},
+                "promptRevision": getattr(getattr(self,'controller',None),'version',None) if self.dialogue_mode=="semantic" else "controller-13" if self.dialogue_mode=="controller" else self.prompt_mode, "nativeTts": False, "openaiServerVad": False},
             "diagnosticError": self.diagnostic_error,
             **({'productionSnapshot':__import__('production_calls').snapshot(self)} if self.production else {})})
         self._saved_status = self.status
@@ -408,7 +408,10 @@ def production_public_url():
 async def dial_pipecat(s,public):
     background=await select_background(s,public)
     breath=await select_breath(s,public)
-    custom = {"call_id": s.id, "to": s.to, "caller_id": os.environ.get("VOX_CALLER_ID", ""),
+    from customer_legend import calling_number_suffix
+    caller_id=os.environ.get("VOX_CALLER_ID", "")
+    s.calling_number_suffix=calling_number_suffix(caller_id)
+    custom = {"call_id": s.id, "to": s.to, "caller_id": caller_id,
               "stream_url": public.replace("https:", "wss:", 1) + f"/media/{s.id}?token={s.token}",
               "event_url": public + f"/events/{s.id}?token={s.token}","max_call_seconds":s.max_call_seconds,
               "line_gate":s.dialogue_mode=='semantic'}
