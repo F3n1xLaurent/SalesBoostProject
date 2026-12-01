@@ -56,7 +56,10 @@ def is_backchannel(text: str, duration_ms: float) -> bool:
 def is_receipt_only(text: str) -> bool:
     """A bare receipt acknowledges listening; it states no property of a car."""
     if '?' in text:return False
-    words=re.findall(r'\w+',text.casefold())
+    value=' '.join(re.findall(r'\w+',text.casefold()))
+    value=re.sub(r'\b(?:я )?вас (понял|поняла)\b',r'\1',value)
+    value=re.sub(r'\b(понял|поняла) вас\b',r'\1',value)
+    words=value.split()
     return bool(0<len(words)<=4 and set(words)<={'отлично','понятно','ясно','понял','поняла','хорошо','спасибо'})
 
 

@@ -53,4 +53,31 @@ curl -fsS https://sales.example.com/pipecat/health
 
 Оба контейнера должны быть healthy; `/health` — provider=pipecat, `/pipecat/health` — `{"ok":true}`. После этого выполнить один контрольный звонок и проверить аудио, запись, завершение и появление отчёта перед запуском аудитории.
 
+## Ошибка чтения `/app/service.py` при старте
+
+`PermissionError: [Errno 13] Permission denied: '/app/service.py'` означает,
+что процесс под UID 10001 не может прочитать исходный файл. Прежний `COPY *.py`
+сохранял права файлов из контекста сборки: при исходных `600` файл в образе
+принадлежал root и оставался недоступным пользователю `pipecat`. В частности,
+это возможно при обновлении checkout в SSH-сессии с `umask 077`. При выгрузке
+журналов такой umask следует ограничивать подоболочкой, чтобы он не влиял
+на последующие команды.
+
+Dockerfile теперь задаёт `COPY --chmod=0644` для Python-файлов и нормализует
+права аудио: каталоги `0755`, WAV-файлы `0644`. Проверка runtime-слоя на закрытом
+контексте (`600` для файлов, `700` для аудиокаталога) воспроизвела ошибку до
+исправления; после него UID 10001 читает все 106 исходных/аудиофайлов, сервис
+запускается через Uvicorn и проходит штатный healthcheck.
+
+Для восстановления на сервере до доставки обновлённого Dockerfile можно
+нормализовать права исходного контекста и пересобрать:
+
+```sh
+cd /srv/salesboost
+umask 022
+chmod 755 apps/pipecat-hypothesis apps/pipecat-hypothesis/audio
+chmod 644 apps/pipecat-hypothesis/*.py apps/pipecat-hypothesis/audio/*.wav
+docker compose -f compose.prod.yaml -f compose.pipecat.prod.yaml up -d --build app pipecat
+```
+
 Локально проверено объединение compose: два сервиса, совпадающий общий токен, app→pipecat по имени сервиса, ожидание healthcheck, отсутствие опубликованного порта Pipecat, дополнительный постоянный volume. Полный production build и Nginx на удалённом сервере не запускались.

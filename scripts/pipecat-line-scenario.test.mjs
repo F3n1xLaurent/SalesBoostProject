@@ -35,6 +35,23 @@ test('production records stereo at connection and sends the official Vox session
 });
 
 for(const file of ['voximplant/scenario_voice_pipecat.js','voximplant/scenario_voice_pipecat_hypothesis.js']) {
+  test(file+': retains a restarted tag until backend confirms the final end',()=>{
+    const s=fixture(file);s.command('set_output_enabled',{enabled:true});
+    s.command('begin_output',{tag:'pc-18'});
+    s.socket.onmediastarted({tag:'pc-18'});
+    s.socket.onmediaended({tag:'pc-18',mediaInfo:{duration:1}});
+    assert.equal(s.socket.sent.at(-1).streamSealed,false);
+    s.socket.onmessage({text:JSON.stringify({event:'stop',stop:{tag:'pc-18'}})});
+    s.socket.onmediastarted({tag:'pc-18'});
+    assert.equal(s.socket.sent.at(-1).action,'started');
+    s.socket.onmediaended({tag:'pc-18',mediaInfo:{duration:3}});
+    assert.equal(s.socket.sent.at(-1).streamSealed,true);
+    assert.equal(s.socket.sent.at(-1).mediaInfo.duration,3);
+    s.command('end_output',{tag:'pc-18'});
+    const count=s.socket.sent.length;
+    s.socket.onmediaended({tag:'pc-18',mediaInfo:{duration:3}});
+    assert.equal(s.socket.sent.length,count);
+  });
   test(file+': breath survives manager barge-in and stops when agent starts',()=>{
     const s=fixture(file,true);s.command('set_output_enabled',{enabled:true});
     const cue=s.players[1];s.command('play_breath',{commandId:'b'.repeat(32)});

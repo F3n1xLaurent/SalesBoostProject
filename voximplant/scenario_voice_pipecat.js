@@ -161,6 +161,11 @@ VoxEngine.addEventListener(AppEvents.Started, function (startedEvent) {
       socket.onmessage = function (e) {
         var message;
         try { message = JSON.parse(e.text || e.data || "{}"); } catch (_) { return; }
+        if (message.event === "stop") {
+          var stopped = message.stop && message.stop.tag;
+          if (allowedTags[stopped]) allowedTags[stopped].sealed = true;
+          return;
+        }
         if (message.customEvent !== "control") return;
         if (message.action === "diagnostic_ping" && typeof message.nonce === "string") {
           var receivedAt = Date.now();
@@ -189,8 +194,10 @@ VoxEngine.addEventListener(AppEvents.Started, function (startedEvent) {
           stopBreath(false);
         } else if (message.action === "begin_output" && speechEnabled && /^pc-\d+$/.test(message.tag)) {
           stopBreath(false);
-          allowedTags[message.tag] = true;
+          allowedTags[message.tag] = { sealed: false };
           socket.sendMediaTo(mixer || call, { tag: message.tag });
+        } else if (message.action === "end_output") {
+          delete allowedTags[message.tag];
         } else if (message.action === "clear_media") {
           // Flush audio already buffered in VoxEngine, in addition to Pipecat's queues.
           socket.clearMediaBuffer();
@@ -205,8 +212,10 @@ VoxEngine.addEventListener(AppEvents.Started, function (startedEvent) {
       };
       socket.onmediaended = function (e) {
         if (!allowedTags[e.tag]) return;
-        delete allowedTags[e.tag];
-        socket.send(JSON.stringify({ customEvent: "playback", action: "ended", tag: e.tag, remoteUtcMs: Date.now() }));
+        // An underrun can end and restart the same tag. Only the backend
+        // releases it after acknowledging the sealed stream's final end.
+        socket.send(JSON.stringify({ customEvent: "playback", action: "ended", tag: e.tag,
+          streamSealed: allowedTags[e.tag].sealed, mediaInfo: e.mediaInfo || {}, remoteUtcMs: Date.now() }));
       };
       socket.onclose = function () {
         if (finished) return;

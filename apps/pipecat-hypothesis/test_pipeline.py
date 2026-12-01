@@ -77,6 +77,43 @@ class SerializerTests(unittest.IsolatedAsyncioTestCase):
         control = json.loads(self.ws.send_text.call_args.args[0])
         self.assertEqual(control["action"], "hangup")
 
+    async def test_call_1612_intermediate_end_after_local_seal_does_not_confirm_tail(self):
+        e=self.s.evidence;e.current_response_id='answer'
+        e.messages['answer']={'text':'Да, небольшой первоначальный взнос у меня есть.'}
+        e.delivery.response('answer').update(generated_done=True,tts_done=True)
+        await self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*49920,16000,1))
+        tag=self.s.playback.active
+        await self.serializer.seal()
+        self.s.playback.finish_requested=True
+        await self.serializer.deserialize(json.dumps({'customEvent':'playback','action':'ended','tag':tag,
+            'streamSealed':False,'mediaInfo':{'duration':1}}))
+        self.assertIn(tag,self.s.playback.pending)
+        self.assertFalse(e.delivery.complete('answer'))
+        self.assertEqual(self.s.status,'connected')
+        await self.serializer.deserialize(json.dumps({'customEvent':'playback','action':'started','tag':tag}))
+        await self.serializer.deserialize(json.dumps({'customEvent':'playback','action':'ended','tag':tag,
+            'streamSealed':True,'mediaInfo':{'duration':3}}))
+        self.assertTrue(e.delivery.complete('answer'))
+        self.assertEqual(self.s.status,'ending')
+        self.assertEqual(sum(r['event']=='response_phone_confirmed' for r in e.events),1)
+
+    async def test_remote_seal_does_not_override_an_incomplete_played_duration(self):
+        await self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*49920,16000,1))
+        tag=self.s.playback.active
+        await self.serializer.seal()
+        await self.serializer.deserialize(json.dumps({'customEvent':'playback','action':'ended','tag':tag,
+            'streamSealed':True,'mediaInfo':{'duration':1}}))
+        self.assertIn(tag,self.s.playback.pending)
+
+    async def test_intermediate_end_before_local_seal_is_not_replayed_as_final(self):
+        self.s.controller=SimpleNamespace()
+        await self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1))
+        tag=self.s.playback.active
+        await self.serializer.deserialize(json.dumps({'customEvent':'playback','action':'ended','tag':tag,
+            'streamSealed':False,'mediaInfo':{'duration':0}}))
+        await self.serializer.seal()
+        self.assertIn(tag,self.s.playback.pending)
+
     async def test_16_to_24_and_24_to_16_are_not_reinterpreted(self):
         # Actual Pipecat stream resampler, not a fake codec conversion.
         message = json.loads(await self.serializer.serialize(OutputAudioRawFrame(b"\0\0" * 2400, 24000, 1)))

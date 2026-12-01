@@ -16,8 +16,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libsndfile1 lib
     && mkdir -p /data/logs && chown -R pipecat:pipecat /data
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY *.py ./
+COPY --chmod=0644 *.py ./
 COPY audio/ ./audio/
+RUN chmod 0755 /app /app/audio && chmod 0644 /app/audio/*.wav
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     PIPECAT_LOG_DIR=/data/logs XDG_CACHE_HOME=/tmp/cache LOGURU_LEVEL=INFO
 USER pipecat

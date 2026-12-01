@@ -12,11 +12,12 @@ from copy import deepcopy
 from pipecat.services.openai.realtime import events
 from dialogue_controller import DialogueController,normalized
 from controller_visit import VisitProposal,same_clock,affirmative,confirms_slot,clock_minutes,visit_window,business_hours
-from turn_meaning import interpret,review_acceptance,review_answer_coverage,review_location_request,MODEL
+from turn_meaning import interpret,review_acceptance,review_answer_coverage,review_location_request,reconcile_specific_requests,MODEL
 from speech_ledger import SpeechLedger,fingerprint
 from customer_legend import choose_name
 from customer_grammar import customer_gender,grammar_instruction,agree_first_person
 from speech_pronunciation import normalize_speech
+from subject_details import DIGITS,known_subject_details,subject_detail_replies
 from line_gate import LineGate,greeting_only,company_greeting_only,announces_transfer,name_question_only
 from breath import BreathCue
 from fragment_recovery import FragmentRecovery
@@ -24,7 +25,7 @@ from first_contact import FirstContact
 from policy import is_introductory_greeting,is_courtesy_fragment,is_receipt_only,SUSTAINED_MS,is_audio_handoff_cue,sustained_interruption_ms
 from plan_context import plan_need,selected_subject,subject_scope,target_location,call_purpose,spoken_subject,catalogue_subject_fallback,omit_spoken_generation
 
-SEMANTIC_VERSION='semantic-61'
+SEMANTIC_VERSION='semantic-66'
 
 
 class SemanticController(DialogueController):
@@ -57,6 +58,7 @@ class SemanticController(DialogueController):
         self.continuation_quiet_seconds=.6;self.interruption_resume_wait=1.
         self.continuation_resume_epoch=None
         self.native_completions=set()
+        self.subject_details={}
         self.s.evidence.memory.semantic_mode=True
         self.s.evidence.event('semantic_configuration',model=MODEL,version=SEMANTIC_VERSION,
             sustained_interruption_ms=sustained_interruption_ms(self.s))
@@ -82,6 +84,13 @@ class SemanticController(DialogueController):
         self.texts['contact_unknown']='Сейчас номер наизусть не вспомню.'
         for key in ('contact_same','contact_different','contact_unknown'):
             self.clips[key]=await voice_clip(self.s,self.texts[key])
+        self.texts['private_buyer']='Как частное лицо.'
+        self.clips['private_buyer']=await voice_clip(self.s,self.texts['private_buyer'])
+        self.subject_details=known_subject_details(self.s)
+        for detail,reply in subject_detail_replies(self.subject_details).items():
+            key='subject_detail_'+detail
+            self.texts[key]=reply
+            self.clips[key]=await voice_clip(self.s,reply)
         self.texts['accident_notice']='Спасибо, что предупредили про ДТП.'
         self.texts['accident_visit_farewell']='Спасибо, что предупредили про ДТП. Подробности уточню при осмотре. До встречи!'
         for key in ('accident_notice','accident_visit_farewell'):
@@ -174,6 +183,45 @@ class SemanticController(DialogueController):
             and question.get('response_id') and getattr(turn,'question_audio_sending',False)
             and not self.s.evidence.delivery.response(question['response_id'])['interrupted']
             and is_receipt_only(text))
+
+    def defers_short_plan_answer(self,batch,turn):
+        """Keep a brief real answer, but let the question finish playing first."""
+        question=turn.question or {}
+        identifier=question.get('response_id')
+        required={row['key'] for row in self.s.evidence.memory.topics.required}
+        if (not turn.overlap or turn.interrupted or not 0<=turn.duration_ms<SUSTAINED_MS
+                or question.get('kind')!='plan'
+                or question.get('topic') not in required or not identifier
+                or self.s.evidence.delivery.complete(identifier)
+                or self.s.evidence.delivery.response(identifier)['interrupted']):return False
+        if not any(tag in self.s.playback.pending
+                for tag in self.s.evidence.delivery.response(identifier)['tags']):return False
+        if any((row.get('question') or {}).get('response_id')!=identifier for row in batch):return False
+        text=' '.join(row['text'] for row in batch)
+        words=re.findall(r'\w+',text.casefold())
+        return bool('?' not in text and 0<len(words)<=6 and set(words)&{'да','нет','конечно'}
+            and set(words)<={'да','нет','конечно','понял','поняла','вас','я','спасибо','хорошо'})
+
+    def ignores_subject_readback(self,text,turn):
+        """An employee reading along must not restart a known literal answer."""
+        clip=self.last_clip or {};identifier=clip.get('response_id')
+        if (not self.line.can_speak or not turn.overlap or turn.interrupted or '?' in text
+                or not 0<=turn.duration_ms<1600 or not identifier
+                or turn.playback_response_id!=identifier or self.s.evidence.delivery.complete(identifier)
+                or self.s.evidence.delivery.response(identifier)['interrupted']):return False
+        detail=next((key for key in ('identifier','year','condition')
+            if self.texts.get('subject_detail_'+key)==clip.get('text')),None)
+        if not detail:return False
+        value=normalized(text)
+        if value in ('дальше','давайте дальше'):return True
+        labels={'identifier':('номер лота','номер объявления'),'year':('год выпуска',),'condition':('с пробегом',)}
+        if value in labels[detail]:return True
+        if detail!='identifier':return False
+        for label in labels[detail]:
+            if value.startswith(label+' '):value=value[len(label)+1:]
+        value=re.sub(r'[0-9]+',lambda m:' '.join(DIGITS[int(digit)] for digit in m[0]),value)
+        digits=' '.join(DIGITS[int(digit)] for digit in self.subject_details['identifier'])
+        return bool(value and (' '+value+' ') in (' '+digits+' '))
 
     def question_history(self):
         rows=[];seen=set()
@@ -438,6 +486,7 @@ class SemanticController(DialogueController):
             'reply_focus':(self.last_meaning or {}).get('reply_focus','other'),
             'manager_questions':(self.last_meaning or {}).get('buyer_question_parts',[]),
             'SCENARIO_SCOPE':subject_scope(self.s),
+            'known_subject_details':self.subject_details,
             'target_location':target_location(self.s),
             'last_question':self.last_question,'last_assistant_reply':(self.last_clip or {}).get('text'),
             'active_visit':self.visit.offered,'facts':self.s.evidence.memory.facts,
@@ -993,6 +1042,7 @@ class SemanticController(DialogueController):
             # A timeout/provider failure must not fall back to the old keyword
             # interpreter or silently accept a booking.
             await self.failed_interpretation(exc,epoch);return
+        reconcile_specific_requests(meaning)
         if epoch!=self.epoch or self.unavailable():
             self.s.evidence.event('semantic_stale_discarded',source_turn=turn);return
         if self.defer_while_manager_speaks():return
@@ -1056,6 +1106,9 @@ class SemanticController(DialogueController):
             meaning['other_questions']=permission=='mixed'
             meaning['reply_focus']='other' if permission=='mixed' else 'none'
             if meaning['control']=='attention':meaning['control']='continue'
+        if meaning.get('buyer_status_request') in ('only','mixed'):
+            meaning['reply_focus']='buyer_status' if meaning['buyer_status_request']=='only' else 'other'
+            meaning['other_questions']=True;meaning['next_question']=False
         focus=meaning.get('reply_focus')
         if focus=='visit_only' and meaning.get('buyer_question_parts'):
             # A separately extracted non-visit question still needs its answer.
@@ -1065,7 +1118,7 @@ class SemanticController(DialogueController):
                 meaning[key]=False
             meaning['visit_request']='details'
             self.s.evidence.event('semantic_visit_only_reply',source_turn=turn)
-        elif focus in ('familiarity','own_vehicle','beneficiary','selected_subject','preferences','prior_contact'):
+        elif focus in ('familiarity','own_vehicle','beneficiary','buyer_status','selected_subject','preferences','prior_contact'):
             for key in ('confirmation_request','name_confirmation','subject'):
                 meaning[key]=False
             # Identifying the requested car is a subject request, including
@@ -1266,6 +1319,19 @@ class SemanticController(DialogueController):
             self.waiting=True;self.thinking.cancel('semantic_'+control);await self.stop_backchannel()
             self.s.evidence.event('controller_wait',reason='semantic_'+control);return
         contact=meaning.get('contact_check','none')
+        detail=meaning.get('subject_detail','none')
+        detail_key='subject_detail_'+detail
+        if control=='continue' and detail_key in self.clips and not self.terminal_action:
+            self.pending_answer_keys=[];self.requested_answers={}
+            identifier=await self.speak(detail_key,repeat_reason='requested_subject_detail')
+            if identifier:self.continue_after_playback(identifier,self.after_buyer_answer(action or 'advance'),text,epoch,batch)
+            return
+        if (control=='continue' and meaning.get('buyer_status_request')=='only' and not self.terminal_action
+                and not re.search(r'юридическ|юрлиц|организаци|для\s+компании|\bООО\b|\bИП\b',plan_need(self.s),re.I)):
+            self.pending_answer_keys=[];self.requested_answers={}
+            identifier=await self.speak('private_buyer',repeat_reason='requested_buyer_status')
+            if identifier:self.continue_after_playback(identifier,self.after_buyer_answer(action or 'advance'),text,epoch,batch)
+            return
         if control=='continue' and contact in ('same','different','unknown') and not self.terminal_action:
             if not getattr(self.s,'calling_number_suffix',None):contact='unknown'
             self.pending_answer_keys=[];self.requested_answers={}
@@ -1706,6 +1772,10 @@ class SemanticController(DialogueController):
             'не объясняй технические ограничения проверки. При проверке номера используй только buyer_information.calling_number_suffix: '
             'можно подтвердить совпавшие последние четыре цифры номера, с которого звонишь, но не весь номер и не его владельца. '
             'Если этих цифр нет, скажи просто «Сейчас номер наизусть не вспомню». Не выдумывай цифры и не принимай номер салона за свой.')
+        self.fallback_goal+=('\nНа вопрос «новая или с пробегом?» ответь только этим признаком одной короткой фразой. '
+            'Не добавляй состояние, историю, пробег, модель или цену, если их сейчас не спрашивают. '
+            'По номеру объявления и году используй known_subject_details, если поле известно. Номер произноси по цифрам, '
+            'сохраняя начальные нули. Не сокращай и не дополняй его; отсутствующее поле не заменяй телефоном, ценой или историей владельцев.')
         if (self.last_meaning or {}).get('seller_permission','none')!='none':
             self.fallback_goal+='\nСотрудник просит разрешения задать тебе вопросы. Коротко согласись и ответь на уже заданные вопросы, если они есть. Затем передай слово сотруднику; не задавай свой следующий вопрос и не прощайся.'
         if clarify:
@@ -1727,7 +1797,9 @@ class SemanticController(DialogueController):
             self.fallback_goal+='\nСЕЙЧАС вопрос о твоей нынешней машине/её замене или trade-in. Дай только запрошенный ответ о ней, по легенде и потребности. Не подтверждай приобретаемую модель, город или прошлое обращение.'
         elif focus=='beneficiary':
             self.fallback_goal+='\nСЕЙЧАС спрашивают только ДЛЯ КОГО выбираешь машину. Ответь только на это. Не рассказывай об изучении модели, фотографиях или прошлом общении.'
-        elif focus=='selected_subject':
+        if focus=='buyer_status' or (self.last_meaning or {}).get('buyer_status_request') in ('only','mixed'):
+            self.fallback_goal+='\nСЕЙЧАС спрашивают правовой статус покупателя: частное/физическое лицо или юридическое лицо/организация. Назови именно статус, а не «Для себя». Если в потребности явно задано оформление на организацию или ИП, сохрани его; иначе отвечай «Как частное лицо». При смешанном вопросе ответь также на остальные части.'
+        if focus=='selected_subject':
             self.fallback_goal+='\nСЕЙЧАС уточняют выбранную марку/модель или характеристику. Назови запрошенное, используя краткое название из SCENARIO_SCOPE.spoken_subject; если также спрашивают желаемые опции, ответь и на них. Если модель нигде не задана, прямо сообщи, что ещё не выбрал, и назови потребность без собственного вопроса. Не читай римское поколение вроде «, I».'
         elif focus=='preferences':
             self.fallback_goal+='\nСЕЙЧАС спрашивают, какие свойства и опции важны тебе как покупателю. Назови предпочтения из потребности и легенды. Это не просьба перечислить комплектацию выбранной машины; не приписывай ей неизвестные опции.'

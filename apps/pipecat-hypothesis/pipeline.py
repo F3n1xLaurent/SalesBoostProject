@@ -183,6 +183,7 @@ class VoxSerializer(FrameSerializer):
         self.last_rtt = None
         self.clock_offset_ms = None
         self.tag_sent_utc = {}
+        self.tag_samples = {}
         self.early_ends = {}
         self.output_response_id = None
 
@@ -265,6 +266,7 @@ class VoxSerializer(FrameSerializer):
                    "payload": base64.b64encode(audio).decode()}
         self.chunk += 1
         self.samples += len(audio) // 2
+        self.tag_samples[p.active] = self.samples
         return self.envelope("media", payload)
 
     async def deserialize(self, data):
@@ -311,8 +313,23 @@ class VoxSerializer(FrameSerializer):
             tag, action = str(message.get("tag", "")), message.get("action")
             turn = self.tag_turns.get(tag, e.output_turn)
             backchannel=e.delivery.responses.get(self.tag_responses.get(tag),{}).get("kind")=="backchannel"
+            # MediaEventEnded also means an underrun. Its callback may reach us
+            # after seal(), although VoxEngine has not received the stream's
+            # stop yet. Keep the tag alive until that remote boundary and the
+            # played duration agree; never advance the dialogue on this pause.
+            info=message.get('mediaInfo') or {}
+            duration=info.get('duration') if isinstance(info,dict) else None
+            sent_seconds=self.tag_samples.get(tag,0)//16000
+            incomplete_end=(message.get('streamSealed') is False
+                or isinstance(duration,(int,float)) and duration<sent_seconds)
             e.event("playback_callback", action=action, tag=tag, response_id=self.tag_responses.get(tag),
-                    accepted=tag in p.pending and (action!="ended" or tag in p.sealed), sealed=tag in p.sealed, pending_tags=sorted(p.pending), simulation=bool(getattr(self.session, "is_simulation", False)))
+                    accepted=tag in p.pending and (action!="ended" or tag in p.sealed and not incomplete_end),
+                    sealed=tag in p.sealed, stream_sealed=message.get('streamSealed'), played_seconds=duration,
+                    pending_tags=sorted(p.pending), simulation=bool(getattr(self.session, "is_simulation", False)))
+            if action=='ended' and tag in p.pending and incomplete_end:
+                self.early_ends.pop(tag,None)
+                e.event('playback_intermediate_end',tag=tag,played_seconds=duration,sent_seconds=sent_seconds)
+                return None
             if action=="ended" and tag in p.pending and tag not in p.sealed and getattr(self.session,"controller",None):
                 self.early_ends[tag]=(self.samples,data)
                 e.event("playback_end_deferred_until_seal",tag=tag)
@@ -327,6 +344,7 @@ class VoxSerializer(FrameSerializer):
                     e.latency("playback_start_ms", "audio_sent", turn=turn)
                     e.latency("speech_to_playback_ms", "speech_end", turn=turn)
             elif action == "ended" and p.acknowledge(tag):
+                await self.send({'customEvent':'control','action':'end_output','tag':tag})
                 response_id = e.delivery.ack(tag)
                 if response_id and not backchannel and e.delivery.complete(response_id):
                     message = e.messages.get(response_id, {})
@@ -341,6 +359,11 @@ class VoxSerializer(FrameSerializer):
                 if self.tag_responses.get(tag) and not backchannel:
                     e.last_played_id = self.tag_responses[tag]
                 e.latency("playback_duration_ms", "audio_sent", turn=turn)
+                controller=getattr(self.session,'controller',None)
+                llm=getattr(controller,'llm',None)
+                if (llm and getattr(llm,'answer_audio_wait',None)
+                        and llm.answer_audio_wait==self.tag_responses.get(tag)):
+                    await llm.dispatch_controller_input()
                 await self.maybe_hangup()
         return None
 
@@ -363,6 +386,7 @@ class Turn:
     speech_end: float | None = None
     question: dict | None = None
     question_audio_sending: bool = False
+    playback_response_id: str | None = None
 
 
 class TurnMonitor(FrameProcessor):
@@ -412,6 +436,7 @@ class TurnMonitor(FrameProcessor):
                 if getattr(self.session,"controller",None):await self.session.controller.new_input()
                 e.turn += 1
                 self.turn = Turn(self.session.playback.busy, number=e.turn,
+                    playback_response_id=e.current_response_id,
                     question=dict(self.session.controller.last_question) if getattr(self.session,"controller",None) and self.session.controller.last_question else None)
                 identifier=(self.turn.question or {}).get('response_id')
                 tags=e.delivery.responses.get(identifier,{}).get('tags',set())
@@ -498,6 +523,7 @@ class GatedRealtime(OpenAIRealtimeLLMService):
         self.deferred_response = None
         self.user_speaking = False
         self.continuation_task = None
+        self.answer_audio_wait = None
         self.speech_filters = {}
         self.spoken_text = {}
         self.finalized_responses = set()
@@ -1258,6 +1284,12 @@ class GatedRealtime(OpenAIRealtimeLLMService):
         if not batch:return
         if hasattr(controller,'awaiting_answer_for') and controller.awaiting_answer_for(batch):return
         turn=self.monitor.turn
+        self.answer_audio_wait=None
+        if hasattr(controller,'defers_short_plan_answer') and controller.defers_short_plan_answer(batch,turn):
+            self.answer_audio_wait=turn.question['response_id']
+            self.session.evidence.event('controller_answer_waits_for_playback',response_id=self.answer_audio_wait,
+                source_turns=[row['turn'] for row in batch])
+            return
         if turn.overlap and not turn.interrupted and self.session.playback.busy:
             turn.interrupted=True
             controller.serializer.queue_cleared_event.clear()
@@ -1376,12 +1408,13 @@ class GatedRealtime(OpenAIRealtimeLLMService):
         opening_ack=(controller and hasattr(controller,'ignores_opening_ack') and controller.ignores_opening_ack(evt.transcript,turn))
         opening_fragment=(controller and hasattr(controller,'ignores_opening_fragment') and controller.ignores_opening_fragment(evt.transcript,turn))
         plan_receipt=(controller and hasattr(controller,'ignores_plan_receipt') and controller.ignores_plan_receipt(evt.transcript,turn))
-        if opening_ack or opening_fragment or plan_receipt:
+        subject_readback=(controller and hasattr(controller,'ignores_subject_readback') and controller.ignores_subject_readback(evt.transcript,turn))
+        if opening_ack or opening_fragment or plan_receipt or subject_readback:
             self.session.evidence.event('user_transcript',text=evt.transcript,turn=turn.number,item_id=evt.item_id,
-                status='non_interrupting_opening_ack' if opening_ack else 'non_interrupting_opening_fragment' if opening_fragment else 'non_interrupting_plan_receipt',
+                status='non_interrupting_opening_ack' if opening_ack else 'non_interrupting_opening_fragment' if opening_fragment else 'non_interrupting_plan_receipt' if plan_receipt else 'non_interrupting_subject_readback',
                 reply_reference=self.session.evidence.reply_references.get(turn.number))
             await self.send_client_event(events.ConversationItemDeleteEvent(item_id=evt.item_id))
-            self.session.evidence.event('opening_ack_overlap_ignored' if opening_ack else 'opening_fragment_overlap_ignored' if opening_fragment else 'plan_receipt_overlap_ignored',
+            self.session.evidence.event('opening_ack_overlap_ignored' if opening_ack else 'opening_fragment_overlap_ignored' if opening_fragment else 'plan_receipt_overlap_ignored' if plan_receipt else 'subject_readback_overlap_ignored',
                 text=evt.transcript,turn=turn.number,speech_duration_ms=turn.duration_ms,
                 scope='short cue while question audio is being sent; not answer coverage')
             if hasattr(controller,'on_ignored_input'):await controller.on_ignored_input(turn)

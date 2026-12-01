@@ -5,7 +5,7 @@ from policy import Playback, Evidence, is_backchannel, TTS_MODELS
 class PolicyTests(unittest.TestCase):
     def test_bare_receipts_do_not_include_actual_answers_questions_or_stop_commands(self):
         from policy import is_receipt_only
-        for text in ('Отлично.','Понятно','Поняла, спасибо.','Хорошо, ясно.'):
+        for text in ('Отлично.','Понятно','Поняла, спасибо.','Хорошо, ясно.','Поняла вас.','Я вас понял, спасибо.'):
             self.assertTrue(is_receipt_only(text),text)
         for text in ('Да.','Нет.','Да, спасибо.','Стоп.','Хорошо?','Отлично, сервисная книжка есть.',
                      'Всё отлично с сервисной книжкой.','Хорошо, подождите.','Спасибо, до свидания.'):

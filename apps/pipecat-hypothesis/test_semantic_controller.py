@@ -1,5 +1,6 @@
 import asyncio
 import json
+import json
 import os
 import time
 from datetime import datetime
@@ -211,6 +212,47 @@ class SemanticTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.c.ignores_plan_receipt('Отлично.',turn))
         turn.interrupted=False;turn.question={'kind':'plan','topic':'visit','response_id':'proposal'}
         self.assertFalse(self.c.ignores_plan_receipt('Отлично.',turn))
+
+    async def test_call_1607_short_yes_waits_for_question_audio_without_being_lost(self):
+        from pipeline import VoxSerializer
+        from pipecat.frames.frames import OutputAudioRawFrame
+        await self.c.speak(self.keys[0]);identifier=self.c.last_question['response_id']
+        transport=VoxSerializer(self.s,SimpleNamespace(send_text=AsyncMock()))
+        self.c.serializer=transport
+        self.s.evidence.current_response_id=identifier
+        self.s.evidence.delivery.response(identifier).update(generated_done=True,tts_done=True)
+        await transport.serialize(OutputAudioRawFrame(b'\0\1'*16000,16000,1))
+        tag=self.s.playback.active
+        turn=Turn(True,380,number=2,question=dict(self.c.last_question),question_audio_sending=True)
+        self.monitor.turn=turn;self.s.evidence.turn=2;self.c.receive_batch=Mock()
+        llm=GatedRealtime(self.s,self.monitor,api_key='test');self.c.llm=llm
+        llm.send_client_event=AsyncMock();llm._handle_interruption=AsyncMock();llm.broadcast_frame=AsyncMock()
+        with patch.object(GatedRealtime.__bases__[0],'handle_evt_input_audio_transcription_completed',new=AsyncMock()):
+            await llm.accept_transcript(SimpleNamespace(item_id='early-yes',transcript='Да'),turn,True)
+        llm._handle_interruption.assert_not_awaited();llm.broadcast_frame.assert_not_awaited()
+        self.c.receive_batch.assert_not_called();self.assertIn(tag,self.s.playback.pending)
+        self.assertEqual(self.c.inputs.snapshot()[-1]['text'],'Да')
+        await transport.seal()
+        await transport.deserialize(json.dumps({'customEvent':'playback','action':'ended','tag':tag,
+            'streamSealed':True,'mediaInfo':{'duration':1}}))
+        self.c.receive_batch.assert_called_once()
+        self.assertEqual(self.c.receive_batch.call_args.args[0][-1]['text'],'Да')
+        self.assertFalse(turn.interrupted)
+
+    async def test_short_answer_wait_does_not_block_a_new_question_or_stop(self):
+        await self.c.speak(self.keys[0]);identifier=self.c.last_question['response_id']
+        self.s.evidence.delivery.segment('still-playing',identifier)
+        self.s.playback.pending.add('still-playing')
+        turn=Turn(True,380,number=2,question=dict(self.c.last_question),question_audio_sending=True)
+        self.monitor.turn=turn
+        for text in ('Да','Нет, конечно.','Поняла вас. Да'):
+            self.assertTrue(self.c.defers_short_plan_answer([{'text':text,'question':turn.question}],turn),text)
+        for text in ('Стоп','Подождите','Да, а как вас зовут?','Нет, кредит не оформляем.'):
+            self.assertFalse(self.c.defers_short_plan_answer([{'text':text,'question':turn.question}],turn),text)
+        turn.question_audio_sending=False
+        self.assertTrue(self.c.defers_short_plan_answer([{'text':'Да','question':turn.question}],turn))
+        turn.interrupted=True
+        self.assertFalse(self.c.defers_short_plan_answer([{'text':'Да','question':turn.question}],turn))
 
     async def test_service_book_fact_after_a_receipt_is_still_saved(self):
         topic=self.keys[0]
