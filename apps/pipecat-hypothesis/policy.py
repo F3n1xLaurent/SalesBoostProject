@@ -22,12 +22,16 @@ def sustained_interruption_ms(session):
     return max(configured,SEMANTIC_HANDOFF_MS) if getattr(session,'dialogue_mode',None)=='semantic' else configured
 
 
-def is_audio_handoff_cue(text: str, duration_ms: float) -> bool:
+def is_audio_handoff_cue(text: str, duration_ms: float, name: str = '') -> bool:
     """Only a complete, brief invitation to continue, with no extra request."""
     if not 0<=duration_ms<SEMANTIC_HANDOFF_MS:return False
     value=' '.join(re.findall(r'\w+',text.casefold()))
+    address=' '.join(re.findall(r'\w+',name.casefold()))
+    if address:
+        value=re.sub(r'^(да )?'+re.escape(address)+r'\s+',r'\1',value)
+        if value.endswith(' '+address):value=value[:-len(address)-1]
     return bool(re.fullmatch(r'(?:алло|hello|hallo|(?:да )?(?:продолжайте|говорите)(?: пожалуйста)?'
-        r'|(?:я )?(?:вас )?слушаю(?: вас)?|(?:извините|простите)(?: пожалуйста)?(?: что)? перебил[а]?'
+        r'|(?:да )?(?:я )?(?:вас )?слушаю(?: вас)?|(?:извините|простите)(?: пожалуйста)?(?: что)? перебил[а]?'
         r'|(?:так )?(?:давайте )?(?:отличный|хороший) вопрос)',value))
 
 
@@ -61,6 +65,20 @@ def is_receipt_only(text: str) -> bool:
     value=re.sub(r'\b(понял|поняла) вас\b',r'\1',value)
     words=value.split()
     return bool(0<len(words)<=4 and set(words)<={'отлично','понятно','ясно','понял','поняла','хорошо','спасибо'})
+
+
+def is_connection_check(text: str) -> bool:
+    # Allow a spoken name before the check, including a mistaken name in ASR.
+    text=re.sub(r'^\s*[А-ЯЁ][а-яё]{1,24},\s*(?=\S)','',text)
+    words=re.findall(r'\w+',text.casefold().replace('ё','е'))
+    value=' '.join(words)
+    if value in ('алло','алле','hello','hallo'):return True
+    allowed={'алло','алле','вы','ты','я','меня','вас','тебя','слышно','слышите','слышишь',
+        'слышу','слушаете','слушаешь','на','связи','еще','хорошо','плохо','очень','не','ли','да','как'}
+    if not words or len(words)>12 or not set(words)<=allowed:return False
+    return bool(set(words)&{'слышно','слышите','слышишь','слушаете','слушаешь'}
+        or 'не' in words and 'слышу' in words
+        or 'на связи' in value and 'я' not in words)
 
 
 def is_introductory_greeting(text: str, duration_ms: float, name: str = '') -> bool:

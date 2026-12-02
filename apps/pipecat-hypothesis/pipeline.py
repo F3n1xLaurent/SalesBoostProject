@@ -241,14 +241,33 @@ class VoxSerializer(FrameSerializer):
         audio = await self._resample_audio_out(frame)
         if not audio:
             return None
-        self.session.evidence.audio("output", audio, 16000)
         p = self.session.playback
         if p.active is None:
+            owner=self.output_response_id or self.session.evidence.current_response_id
+            owner=self.session.evidence.delivery.contexts.get(getattr(frame,'context_id',None),owner)
+            controller=getattr(self.session,'controller',None)
+            kind=self.session.evidence.delivery.responses.get(owner,{}).get('kind')
+            if controller and hasattr(controller,'manager_speaking') and kind not in ('backchannel','recovery'):
+                held=False
+                while controller.manager_speaking():
+                    if (controller.unavailable()
+                            or self.session.evidence.delivery.responses.get(owner,{}).get('interrupted')):
+                        self.session.evidence.event('playback_start_cancelled',response_id=owner)
+                        return None
+                    if not held:
+                        held=True
+                        self.session.evidence.event('playback_start_waits_for_manager',response_id=owner)
+                    # Preserve the first PCM packet. Existing playout retains
+                    # its normal semantic interruption policy; only a new start
+                    # waits for physical speech to end. Cancellation stays live.
+                    await asyncio.sleep(.02)
+                if (controller.unavailable() or line and not line.can_speak
+                        or self.session.evidence.delivery.responses.get(owner,{}).get('interrupted')):
+                    self.session.evidence.event('playback_start_cancelled',response_id=owner)
+                    return None
             tag = p.begin()
             self.tag_turns[tag] = self.session.evidence.output_turn
-            self.tag_responses[tag] = self.output_response_id or self.session.evidence.current_response_id
-            context_id = getattr(frame, "context_id", None)
-            self.tag_responses[tag] = self.session.evidence.delivery.contexts.get(context_id, self.tag_responses[tag])
+            self.tag_responses[tag] = owner
             self.tag_turns[tag] = self.session.evidence.messages.get(self.tag_responses[tag],{}).get("turn",self.tag_turns[tag])
             self.session.evidence.delivery.segment(tag, self.tag_responses[tag])
             self.chunk, self.samples = 0, 0
@@ -262,6 +281,7 @@ class VoxSerializer(FrameSerializer):
             self.session.evidence.event("playback_segment_created", tag=tag, response_id=self.tag_responses[tag], turn=self.tag_turns[tag])
             if self.session.evidence.delivery.responses.get(self.tag_responses[tag],{}).get("kind")!="backchannel":
                 self.session.evidence.latency("speech_to_audio_sent_ms", "speech_end", turn=self.tag_turns[tag])
+        self.session.evidence.audio("output", audio, 16000)
         payload = {"tag": p.active, "chunk": self.chunk, "timestamp": self.samples * 1000 // 16000,
                    "payload": base64.b64encode(audio).decode()}
         self.chunk += 1

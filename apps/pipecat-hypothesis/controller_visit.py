@@ -87,6 +87,19 @@ def goodbye(text):
         and not re.search(r"\bне\b|скаж|сказ|слова|цитат|попрос",text,re.I))
 
 
+def visit_welcome_only(text):
+    value=' '.join(re.findall(r'\w+',text.casefold().replace('ё','е')))
+    return bool(re.fullmatch(r'(?:(?:да|хорошо|отлично|подойдет|договорились|тогда) )*'
+        r'(?:мы )?(?:вас )?(?:подождем|ждем|будем ждать)(?: вас)?(?: в салоне)?',value))
+
+
+def visit_detail_signal(text):
+    # This is only a veto on a contradictory summary label, not a visit intent
+    # classifier. Preserve clock/day/arrival requests even if another field errs.
+    return bool(CLOCK.search(text) or re.search(r'\b(?:когда|сколько|время|времени|день|дня|час\w*|'
+        r'сегодня|завтра|послезавтра|прие[хз]\w*|подъе[хз]\w*|визит\w*|осмотр\w*|встре\w*|запис\w*)\b',text,re.I))
+
+
 def confirms_slot(offer,text):
     if not offer:return False
     if '?' in text or re.search(r'\bне\b|\bнет\b|нельзя|отмен|\bили\b|\bлибо\b|\bно\b|\bесли\b|только|кроме|позже|раньше|уточню|проверю|попробую|может быть|наверное|возможно|постара|надеюсь|думаю|кажется|перенес|перенос|друго[ей]',text,re.I):return False
@@ -98,6 +111,7 @@ def confirms_slot(offer,text):
     # An explicit acceptance is about the active, already queued proposal.
     # It cannot create a day or time on its own.
     booking=bool(re.search(r'\b(?:запис(?:ываю|ываем|ал|ала|али)|запишу|запишем)\b|\b(?:будем|буду)\s+(?:вас\s+ждать|ждать\s+вас)\b|\bжд[её]м\s+вас\b',text,re.I))
+    booking=booking or bool(re.match(r'\s*(?:(?:да|хорошо|отлично|тогда)[,.!\s]+)*(?:мы\s+)?вас\s+жд[её]м\b',text,re.I))
     if booking:return True
     # A mutual commitment confirms the active slot without repeating its time.
     # Keep this separate from short "yes": it is a statement about the visit,

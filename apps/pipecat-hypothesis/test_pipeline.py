@@ -22,6 +22,53 @@ class SerializerTests(unittest.IsolatedAsyncioTestCase):
         self.ws = SimpleNamespace(send_text=AsyncMock())
         self.serializer = VoxSerializer(self.s, self.ws)
 
+    def manager_gate(self,kind='native'):
+        state={'speaking':True};entered=asyncio.Event()
+        def speaking():
+            if state['speaking']:entered.set()
+            return state['speaking']
+        self.s.controller=SimpleNamespace(manager_speaking=speaking,unavailable=lambda:False)
+        self.s.evidence.current_response_id='answer'
+        self.s.evidence.delivery.response('answer')['kind']=kind
+        return state,entered
+
+    async def test_first_audio_packet_waits_for_manager_without_losing_its_prefix(self):
+        state,entered=self.manager_gate()
+        pcm=b'\0\1'*320
+        task=asyncio.create_task(self.serializer.serialize(OutputAudioRawFrame(pcm,16000,1)))
+        try:
+            await asyncio.wait_for(entered.wait(),1)
+            self.ws.send_text.assert_not_awaited();self.assertFalse(self.s.playback.pending)
+            state['speaking']=False
+            packet=json.loads(await asyncio.wait_for(task,1))
+            self.assertEqual(base64.b64decode(packet['media']['payload']),pcm)
+        finally:
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def test_interrupted_response_waiting_to_start_never_creates_a_tag(self):
+        state,entered=self.manager_gate()
+        task=asyncio.create_task(self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1)))
+        try:
+            await asyncio.wait_for(entered.wait(),1)
+            self.s.evidence.delivery.response('answer')['interrupted']=True
+            self.assertIsNone(await asyncio.wait_for(task,1))
+            self.ws.send_text.assert_not_awaited();self.assertFalse(self.s.playback.pending)
+        finally:
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def test_existing_audio_keeps_its_overlap_policy(self):
+        state,entered=self.manager_gate()
+        state['speaking']=False
+        await self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1))
+        state['speaking']=True
+        self.assertIsNotNone(await asyncio.wait_for(self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1)),1))
+
+    async def test_listening_backchannel_can_start_with_manager_speech(self):
+        state,entered=self.manager_gate(kind='backchannel')
+        self.assertIsNotNone(await asyncio.wait_for(self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1)),1))
+
     async def test_paced_marker_preserves_filler_owner_when_transport_clones_pcm(self):
         e=self.s.evidence;e.current_response_id='previous-main'
         e.messages['bc']={'turn':2};e.delivery.contexts['ctx-bc']='bc'

@@ -11,7 +11,7 @@ from copy import deepcopy
 
 from pipecat.services.openai.realtime import events
 from dialogue_controller import DialogueController,normalized
-from controller_visit import VisitProposal,same_clock,affirmative,confirms_slot,clock_minutes,visit_window,business_hours
+from controller_visit import VisitProposal,same_clock,affirmative,confirms_slot,clock_minutes,visit_window,business_hours,visit_welcome_only,visit_detail_signal
 from turn_meaning import interpret,review_acceptance,review_answer_coverage,review_location_request,reconcile_specific_requests,MODEL
 from speech_ledger import SpeechLedger,fingerprint
 from customer_legend import choose_name
@@ -22,10 +22,10 @@ from line_gate import LineGate,greeting_only,company_greeting_only,announces_tra
 from breath import BreathCue
 from fragment_recovery import FragmentRecovery
 from first_contact import FirstContact
-from policy import is_introductory_greeting,is_courtesy_fragment,is_receipt_only,SUSTAINED_MS,is_audio_handoff_cue,sustained_interruption_ms
+from policy import is_introductory_greeting,is_courtesy_fragment,is_receipt_only,is_connection_check,SUSTAINED_MS,is_audio_handoff_cue,sustained_interruption_ms
 from plan_context import plan_need,selected_subject,subject_scope,target_location,call_purpose,spoken_subject,catalogue_subject_fallback,omit_spoken_generation
 
-SEMANTIC_VERSION='semantic-66'
+SEMANTIC_VERSION='semantic-75'
 
 
 class SemanticController(DialogueController):
@@ -160,7 +160,7 @@ class SemanticController(DialogueController):
 
     def ignores_audio_handoff_cue(self,text,turn):
         return bool(self.line.can_speak and turn.overlap and not turn.interrupted
-            and self.s.playback.busy and is_audio_handoff_cue(text,turn.duration_ms))
+            and self.s.playback.busy and is_audio_handoff_cue(text,turn.duration_ms,self.s.evidence.memory.name))
 
     def early_opening_overlap(self,turn):
         question=turn.question or {}
@@ -173,7 +173,8 @@ class SemanticController(DialogueController):
         return self.early_opening_overlap(turn) and normalized(text)=='да' and '?' not in text
 
     def ignores_opening_fragment(self,text,turn):
-        return self.early_opening_overlap(turn) and is_courtesy_fragment(text)
+        return self.early_opening_overlap(turn) and (is_courtesy_fragment(text)
+            or is_receipt_only(text) or normalized(text) in ('знаю','я знаю'))
 
     def ignores_plan_receipt(self,text,turn):
         question=turn.question or {}
@@ -390,6 +391,14 @@ class SemanticController(DialogueController):
         pronounced=normalize_speech(text)
         if pronounced!=text:self.s.evidence.event('semantic_speech_wording_adjusted',response_id=response_id,original=text,text=pronounced)
         text=pronounced
+        if '?' not in text and re.fullmatch(r'(?:(?:да|конечно|да конечно) )?(?:(?:эта|данная) )?(?:машина|автомобиль) '
+                r'(?:(?:сейчас|у нас) )?(?:есть )?в наличии',fingerprint(text)):
+            # A selected-model request can be damaged by ASR into a stock
+            # question. The buyer can identify the car, never promise stock.
+            requested=(self.last_meaning or {}).get('subject') or (self.last_meaning or {}).get('reply_focus')=='selected_subject'
+            replacement=self.texts['subject'] if requested and 'subject' in self.texts else self.texts['receipt_0']
+            self.s.evidence.event('semantic_seller_role_reframed',response_id=response_id,original=text,text=replacement)
+            text=replacement
         value=fingerprint(text)
         if len(value.split())>=8 and value in fingerprint(self.latest_input):
             self.s.evidence.event('native_echo_blocked',response_id=response_id,text=text)
@@ -1046,6 +1055,9 @@ class SemanticController(DialogueController):
         if epoch!=self.epoch or self.unavailable():
             self.s.evidence.event('semantic_stale_discarded',source_turn=turn);return
         if self.defer_while_manager_speaks():return
+        if accepted_directly and meaning['control']=='wait' and visit_welcome_only(text):
+            meaning['control']='continue'
+            self.s.evidence.event('semantic_visit_welcome_not_hold',source_turn=turn)
         if self.terminal_action and meaning.get('callback_reversal'):
             self.terminal_action=None
             self.closing_suspended=False;self.closing_target=None;self.closing_ack_sent=False
@@ -1110,6 +1122,12 @@ class SemanticController(DialogueController):
             meaning['reply_focus']='buyer_status' if meaning['buyer_status_request']=='only' else 'other'
             meaning['other_questions']=True;meaning['next_question']=False
         focus=meaning.get('reply_focus')
+        if (focus=='visit_only' and meaning.get('visit')=='none' and meaning.get('visit_request','none')=='none'
+                and meaning.get('response_seen') and not meaning.get('buyer_question_parts')
+                and not visit_detail_signal(text)):
+            focus=meaning['reply_focus']='none'
+            meaning['contextual_reply']=False
+            self.s.evidence.event('semantic_visit_focus_rejected',reason='answered_other_topic_without_visit_request',source_turn=turn)
         if focus=='visit_only' and meaning.get('buyer_question_parts'):
             # A separately extracted non-visit question still needs its answer.
             focus=meaning['reply_focus']='other'
@@ -1378,6 +1396,11 @@ class SemanticController(DialogueController):
                 return
         if control=='attention' and self.started:
             if not self.needs_opening() and not self.unfinished_question() and not (recall or meaning['name'] or meaning.get('name_confirmation') or supplied or response_seen or meaning['next_question'] or meaning['other_questions']):
+                if not is_connection_check(current) and not meaning.get('listening_ready'):
+                    self.s.evidence.event('semantic_attention_rejected',reason='no_connection_check',source_turn=turn)
+                    self.waiting=True
+                    await self.prepared(['stt_repair'])
+                    return
                 identifier=await self.speak('resume',repeat_reason='requested_connection_check')
                 if identifier:self.continue_after_playback(identifier,'advance',text,epoch,batch)
                 return
@@ -1736,7 +1759,8 @@ class SemanticController(DialogueController):
         self.started=True
         self.native_question_policy='clarification' if clarify else 'answer_only'
         self.fallback_turn=self.s.evidence.turn;self.fallback_empty_recovered=False
-        self.fallback_goal=('Цель из SCENARIO_SCOPE.purpose обязательна: при service речь об обслуживании уже имеющегося автомобиля. Не предлагай купить его и не превращай запись в осмотр перед покупкой. При other не добавляй покупку от себя. Правила о выборе нового автомобиля применяются только к purchase.\n'
+        self.fallback_goal=('Ты говоришь только от лица покупателя. Сотрудник салона проверяет наличие машины, условия продажи и склада. Не отвечай за него «машина в наличии», не обещай наличие, резерв или кредит от имени салона. На уточнение интересующей машины назови выбранную модель; на сообщение о наличии достаточно короткой реакции покупателя.\n'
+            'Цель из SCENARIO_SCOPE.purpose обязательна: при service речь об обслуживании уже имеющегося автомобиля. Не предлагай купить его и не превращай запись в осмотр перед покупкой. При other не добавляй покупку от себя. Правила о выборе нового автомобиля применяются только к purchase.\n'
             '- Если у менеджера несколько похожих автомобилей и он просит уточнить, какой нужен, назови известный год выбранной машины и цвет, при необходимости кратко двигатель. Это уточнение конкретного автомобиля, а не чтение всей модификации.\n'
             '- На прямой вопрос о годе, пробеге, двигателе или комплектации НУЖНО назвать запрошенное значение из selected_subject, даже если краткое вступление его опускает. Год не заменяй «из объявления». Если спрашивают про машину в trade-in, отвечай про неё из chosen_personal_statements/легенды, а не про приобретаемую. Не повторяй «из объявления», если это не помогает ответу. Говори «автомобиль» или «машина», избегай слова «авто».\n'
             '- На открытый вопрос «для кого выбираете?» прямо ответь «Для себя»; на вопрос о сроке назови срок. Не начинай такие ответы с «Да, всё верно»: подтверждение подходит только к вопросу с проверяемым предположением. Не озвучивай управление диалогом: «ждём подтверждения», «время не зафиксировано», «контроллер» и подобные статусы.\n'

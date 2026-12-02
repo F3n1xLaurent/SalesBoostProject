@@ -3,6 +3,15 @@ from policy import Playback, Evidence, is_backchannel, TTS_MODELS
 
 
 class PolicyTests(unittest.TestCase):
+    def test_connection_checks_require_a_connection_signal(self):
+        from policy import is_connection_check
+        for text in ('Алло?', 'Иван, вас не слышно.', 'Вы на связи?', 'Как меня слышно?',
+                'Вы хорошо меня слышите?', 'Я вас не слышу.'):
+            self.assertTrue(is_connection_check(text),text)
+        for text in ('Проблем?', 'Тест-драйв пройти можно, без проблем.', 'Я вас слышу.',
+                'Коллега сказал: вы меня слышите?', 'Меня интересует машина.', 'Алло, какая машина?'):
+            self.assertFalse(is_connection_check(text),text)
+
     def test_bare_receipts_do_not_include_actual_answers_questions_or_stop_commands(self):
         from policy import is_receipt_only
         for text in ('Отлично.','Понятно','Поняла, спасибо.','Хорошо, ясно.','Поняла вас.','Я вас понял, спасибо.'):

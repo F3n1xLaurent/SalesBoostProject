@@ -75,6 +75,16 @@ class LocalLineTests(unittest.TestCase):
 
 
 class LineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_call_1623_we_will_wait_does_not_mute_a_confirmed_visit(self):
+        self.line.state='live';self.line.ever_human=True
+        self.line.classify.return_value=('hold',None,False)
+        for text in ('Подойдет. Подождем.','Подойдёт, мы вас подождём в салоне.','Будем вас ждать, до свидания.'):
+            result=await self.line.route(text,1,1)
+            self.assertEqual(result,'human',text)
+            self.assertTrue(self.line.can_speak)
+        self.line.classify.assert_not_awaited()
+        self.c.serializer.send.assert_not_awaited()
+
     async def asyncSetUp(self):
         evidence=Evidence();evidence.memory=ConversationMemory()
         self.s=SimpleNamespace(evidence=evidence,playback=Playback(),prompt='Покупатель звонит в отдел продаж.',finalized=False)
