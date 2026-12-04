@@ -559,6 +559,8 @@ function ImportEditModal(props: {
   const [editTab, setEditTab] = useState<'settings' | 'tags'>('settings');
   const [sourceFields, setSourceFields] = useState<string[]>([]);
   const [sourceFieldsLoading, setSourceFieldsLoading] = useState(false);
+  const [pendingTemplate, setPendingTemplate] = useState<{ url: string; config: ImportAIConfig; preview: string;
+    format: ImportSourceItem['format']; itemsPath: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [attempted, setAttempted] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -572,6 +574,7 @@ function ImportEditModal(props: {
     setTagRules(props.item.tagRules);
     setEditTab('settings');
     setSourceFields(fieldsFromImportSource(props.item));
+    setPendingTemplate(null);
     setAttempted(false);
     setDeleteConfirmOpen(false);
     setError(null);
@@ -603,6 +606,25 @@ function ImportEditModal(props: {
   const nameInvalid = attempted && !name.trim();
   const urlInvalid = attempted && !url.trim();
 
+  async function rebuildTemplate() {
+    if (!url.trim()) { setError('Укажите URL источника.'); return; }
+    setBusy(true);
+    setError(null);
+    try {
+      const sourceUrl = url.trim();
+      const result = await analyzeImportSource(sourceUrl);
+      const identityField = props.item?.aiConfig.externalIdField;
+      if (identityField && !flattenFieldsFromItems(result.sampleItems).includes(identityField)) {
+        throw new Error('В источнике изменилось поле идентификатора. Требуется проверить сопоставление карточек перед обновлением.');
+      }
+      setPendingTemplate({ url: sourceUrl, config: { ...result.aiConfig,
+        externalIdField: identityField || result.aiConfig.externalIdField }, preview: result.previewItems[0]?.description || '',
+        format: result.format, itemsPath: result.itemsPath });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось обновить шаблон описания.');
+    } finally { setBusy(false); }
+  }
+
   async function save() {
     if (!props.item) return;
     setAttempted(true);
@@ -620,6 +642,8 @@ function ImportEditModal(props: {
         url: url.trim(),
         schedule: schedule === 'manual' ? null : schedule,
         tagRules,
+        ...(pendingTemplate?.url === url.trim() ? { aiConfig: pendingTemplate.config,
+          format: pendingTemplate.format, itemsPath: pendingTemplate.itemsPath } : {}),
       });
       showToast({ type: 'success', title: 'Импорт сохранён', description: updated.name });
       props.onSaved(updated);
@@ -728,7 +752,8 @@ function ImportEditModal(props: {
                     <input
                       className={`sa-input${urlInvalid ? ' sa-field-invalid' : ''}`}
                       value={url}
-                      onChange={(event) => setUrl(event.target.value)}
+                      onChange={(event) => { setUrl(event.target.value); setPendingTemplate(null); }}
+                      disabled={busy}
                       aria-invalid={urlInvalid || undefined}
                     />
                   </label>
@@ -741,6 +766,16 @@ function ImportEditModal(props: {
                       <option value="weekly">Раз в неделю</option>
                     </select>
                   </label>
+                </div>
+                <div style={{ display: 'grid', gap: 8 }}>
+                  <button type="button" className="sa-btn-outline" disabled={busy || !url.trim()} onClick={() => void rebuildTemplate()}>
+                    Обновить шаблон описания
+                  </button>
+                  <div className="sa-meta">Выберем важные данные на одном примере и применим шаблон ко всем записям.</div>
+                  {pendingTemplate && <>
+                    <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{pendingTemplate.preview}</div>
+                    <div className="sa-meta">Сохраните изменения и запустите импорт, чтобы обновить описания.</div>
+                  </>}
                 </div>
               </section>
             )}
@@ -944,7 +979,7 @@ function ImportWizard(props: {
     setAutoRulesBusy(true);
     setAutoRulesError(null);
     try {
-      const generatedRules = await generateImportTagRules({ sampleItems: sample.slice(0, 5), availableFields: fields });
+      const generatedRules = await generateImportTagRules({ sampleItems: sample.slice(0, 1), availableFields: fields });
       setTagRules(generatedRules);
       setAutoRulesGenerated(true);
     } catch (rulesError) {
@@ -966,7 +1001,6 @@ function ImportWizard(props: {
     setBusy(true);
     try {
       const result = await analyzeImportSource(url);
-      const resultFields = flattenFieldsFromItems(result.sampleItems);
       setFormat(result.format);
       setItemsPath(result.itemsPath);
       setSampleItems(result.sampleItems);
@@ -975,7 +1009,6 @@ function ImportWizard(props: {
       setTagRules([]);
       setAutoRulesGenerated(false);
       setStep(2);
-      void generateAutoRules(result.sampleItems, resultFields);
     } catch (analyzeError) {
       setError(analyzeError instanceof Error ? analyzeError.message : 'Не удалось проанализировать источник.');
     } finally {
@@ -985,7 +1018,6 @@ function ImportWizard(props: {
 
   async function openTagStep() {
     setStep(3);
-    if (!autoRulesGenerated && !autoRulesBusy && tagRules.length === 0) void generateAutoRules(sampleItems, availableFields);
   }
 
   async function saveImport() {
@@ -1102,7 +1134,7 @@ function ImportWizard(props: {
               <div style={{ border: '1px solid var(--sa-divider)', borderRadius: 12, padding: 12, background: '#fff' }}>
                 <div className="sa-meta">Автотеги</div>
                 <strong style={{ display: 'block', marginTop: 4, fontSize: 14, ...lineClampStyle(1) }}>
-                  {autoRulesBusy ? 'Готовим...' : tagRules.length ? `Готово: ${tagRules.length}` : autoRulesGenerated ? 'Не сформированы' : 'Запускаем'}
+                  {autoRulesBusy ? 'Готовим...' : tagRules.length ? `Готово: ${tagRules.length}` : autoRulesGenerated ? 'Не сформированы' : 'Настроить на следующем шаге'}
                 </strong>
               </div>
             </div>
@@ -1146,6 +1178,11 @@ function ImportWizard(props: {
 
         {step === 3 && (
           <div style={{ display: 'grid', gap: 16 }}>
+            <button type="button" className="sa-btn-outline" disabled={autoRulesBusy}
+              onClick={() => void generateAutoRules(sampleItems, availableFields)}>
+              {autoRulesBusy ? 'Готовим правила...' : 'Предложить правила тегов'}
+            </button>
+            {autoRulesError && <div role="alert" className="sa-meta">{autoRulesError}</div>}
             <TagRulesEditor availableFields={availableFields} tagRules={tagRules} onChange={setTagRules} />
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
               <button className="sa-btn-outline" onClick={() => setStep(2)}>Назад</button>
@@ -1282,6 +1319,7 @@ export function ImportsPage() {
       await runImportSource(id, { signal: controller.signal });
       await loadList();
       await loadDataItems();
+      await loadTags();
       showToast({ type: 'success', title: 'Данные обновлены' });
     } catch (runError) {
       if (runError instanceof DOMException && runError.name === 'AbortError') return;
@@ -1314,6 +1352,7 @@ export function ImportsPage() {
   function handleImportSaved(item: ImportSourceItem) {
     setItems((current) => current.map((entry) => (entry.id === item.id ? item : entry)));
     void loadList();
+    void loadTags();
   }
 
   function handleImportDeleted(importId: string) {
@@ -1321,6 +1360,7 @@ export function ImportsPage() {
     setSelectedImportIds((current) => current.filter((id) => id !== importId));
     void loadList();
     void loadDataItems();
+    void loadTags();
   }
 
   async function openImportInfo(item: ImportSourceItem) {

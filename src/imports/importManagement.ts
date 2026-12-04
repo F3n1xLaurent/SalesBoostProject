@@ -1,9 +1,12 @@
+import { reportError } from '../monitoring/reportError';
 import crypto from 'crypto';
 import type { Request, Response } from 'express';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { compatibleChatTemperature, openai } from '../lib/openaiClient';
 import { config } from '../config';
+import { inferImportConfig, normalizeDescriptionTemplate, renderDescriptionTemplate, withoutLinks,
+  type DescriptionTemplate } from './descriptionTemplate';
 
 type ImportFormat = 'json' | 'xml' | 'csv';
 type ImportStatus = 'active' | 'paused' | 'error';
@@ -30,6 +33,7 @@ type ImportAIConfig = {
   fieldLabels: Record<string, string>;
   importantFields: string[];
   ignoredFields: string[];
+  descriptionTemplate?: DescriptionTemplate;
 };
 
 type TagRule = {
@@ -69,10 +73,9 @@ const MAX_SOURCE_BYTES = 20_000_000;
 const MAX_SAMPLE_ITEMS = 10;
 const MAX_RUN_ITEMS = 500;
 const SOURCE_FETCH_TIMEOUT_MS = 30_000;
-const AI_CONFIG_TIMEOUT_MS = 15_000;
+const AI_CONFIG_TIMEOUT_MS = 30_000;
 const AI_TAG_RULE_TIMEOUT_MS = 8_000;
 const AI_TAG_RULES_TIMEOUT_MS = 15_000;
-const AI_AUTOTAG_TIMEOUT_MS = 15_000;
 const MAX_AI_AUTOTAG_ITEMS = 5;
 const MAX_GENERATED_TAG_RULES = 15;
 const IMPORT_SCHEDULER_INTERVAL_MS = 60_000;
@@ -270,6 +273,29 @@ function sanitizeXml(xml: string): string {
     .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
     .replace(/<!--[\s\S]*?-->/g, '')
     .trim();
+}
+
+// The item extractor can recover complete records from a truncated XML body.
+// Such a prefix is useful for preview, but cannot retire missing inventory.
+function isCompleteXmlDocument(text: string): boolean {
+  const xml = sanitizeXml(text).replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
+  const tags = /<\/?([A-Za-z_][\w:.-]*)(?:\s+(?:"[^"]*"|'[^']*'|[^'"<>])*)?\s*\/?>/g;
+  const stack: string[] = [];
+  let cursor = 0;
+  let roots = 0;
+  for (const match of xml.matchAll(tags)) {
+    const between = xml.slice(cursor, match.index);
+    if (between.includes('<') || (!stack.length && between.trim())) return false;
+    const token = match[0];
+    if (token.startsWith('</')) {
+      if (stack.pop() !== match[1]) return false;
+    } else {
+      if (!stack.length) roots++;
+      if (!token.endsWith('/>')) stack.push(match[1]);
+    }
+    cursor = match.index! + token.length;
+  }
+  return roots === 1 && stack.length === 0 && !xml.slice(cursor).trim();
 }
 
 function parseXmlNode(xml: string): unknown {
@@ -504,6 +530,7 @@ function normalizeConfig(input: unknown, sampleItems: unknown[]): ImportAIConfig
     fieldLabels: raw.fieldLabels && typeof raw.fieldLabels === 'object' ? raw.fieldLabels as Record<string, string> : {},
     importantFields: pickFields(raw.importantFields, fields.slice(0, 10)),
     ignoredFields: pickFields(raw.ignoredFields, []),
+    ...(raw.descriptionTemplate ? { descriptionTemplate: normalizeDescriptionTemplate(raw.descriptionTemplate, fields) } : {}),
   };
 }
 
@@ -520,13 +547,14 @@ function uniqStrings(values: string[]): string[] {
 
 function buildTitle(item: unknown, config: ImportAIConfig): string {
   const flat = flattenObject(item);
-  const title = config.titleFields.map((field) => valueToText(flat[field])).filter(Boolean).join(' ');
-  return title || valueToText(Object.values(flat).find((value) => value != null)) || 'Без названия';
+  const title = config.titleFields.map((field) => config.descriptionTemplate ? withoutLinks(flat[field]) : valueToText(flat[field])).filter(Boolean).join(' ');
+  return title || (config.descriptionTemplate ? '' : valueToText(Object.values(flat).find((value) => value != null))) || 'Без названия';
 }
 
 function buildDescription(item: unknown, config: ImportAIConfig): string {
   const flat = flattenObject(item);
   const title = buildTitle(item, config);
+  if (config.descriptionTemplate) return renderDescriptionTemplate(title, flat, config.descriptionTemplate, config.titleFields);
   const fields = uniqStrings([
     ...config.importantFields,
     ...config.titleFields,
@@ -711,117 +739,6 @@ function limitRecordForPrompt(input: Record<string, unknown>, maxFields = 40): R
   return result;
 }
 
-function normalizeAiAutotagResult(
-  input: unknown,
-  allowedTags: Set<string>,
-  allowedItemIds: Set<string>,
-): Array<{ itemId: string; tags: string[] }> {
-  const rawItems = Array.isArray(input)
-    ? input
-    : input && typeof input === 'object' && Array.isArray((input as { items?: unknown }).items)
-      ? (input as { items: unknown[] }).items
-      : [];
-
-  return rawItems.map((entry) => {
-    const raw = entry && typeof entry === 'object' ? entry as { itemId?: unknown; id?: unknown; tags?: unknown } : {};
-    const itemId = parseString(raw.itemId) || parseString(raw.id);
-    if (!itemId || !allowedItemIds.has(itemId)) return null;
-    const tags = Array.isArray(raw.tags)
-      ? raw.tags.map((tag) => String(tag || '').trim()).filter((tag) => allowedTags.has(tag))
-      : [];
-    return { itemId, tags: uniqStrings(tags) };
-  }).filter(Boolean) as Array<{ itemId: string; tags: string[] }>;
-}
-
-async function applyAiAutotagsToImportedItems(importSourceId: string, itemIds: string[], rules: TagRule[]): Promise<number> {
-  const enabledRules = rules.filter((rule) => rule.enabled);
-  const targetIds = uniqStrings(itemIds).slice(0, MAX_AI_AUTOTAG_ITEMS);
-  if (targetIds.length === 0 || enabledRules.length === 0) return 0;
-
-  const items = await prisma.importedItem.findMany({
-    where: { importSourceId, id: { in: targetIds } },
-    orderBy: { updatedAt: 'desc' },
-    take: MAX_AI_AUTOTAG_ITEMS,
-  });
-  if (items.length === 0) return 0;
-
-  const allowedTags = new Set(enabledRules.map((rule) => rule.name));
-  const allowedItemIds = new Set(items.map((item) => item.id));
-  const requestId = createRequestId('import-autotag-ai');
-  const startedAt = Date.now();
-
-  try {
-    console.info(`[${requestId}] OpenAI request started: import autotagging`, {
-      provider: config.aiApiProvider,
-      baseURL: config.openaiBaseUrl || 'https://api.openai.com/v1',
-      model: config.openaiImportModel,
-      items: items.length,
-      rules: enabledRules.length,
-      proxyUsed: Boolean(config.httpsProxy && config.aiApiProvider !== 'proxyapi'),
-    });
-
-    const response = await withTimeout(
-      openai.chat.completions.create({
-        model: config.openaiImportModel,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: [
-              'Ты размечаешь импортированные элементы тегами по правилам.',
-              'Верни только JSON вида {"items":[{"itemId":"...","tags":["..."]}]}',
-              'Используй только имена тегов из rules[].name. Если правило не подходит, не добавляй тег.',
-              'Не придумывай новые теги и не меняй itemId.',
-            ].join(' '),
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              task: `Autotag up to ${MAX_AI_AUTOTAG_ITEMS} already imported items by the provided rules.`,
-              rules: enabledRules.map((rule) => ({
-                tag: rule.name,
-                condition: rule.condition,
-              })),
-              items: items.map((item) => ({
-                itemId: item.id,
-                title: item.title,
-                description: truncateText(item.description, 2500),
-                normalizedData: limitRecordForPrompt(safeJsonParse<Record<string, unknown>>(item.normalizedDataJson, {})),
-              })),
-            }).slice(0, 18000),
-          },
-        ],
-        ...compatibleChatTemperature(config.openaiImportModel, 0),
-        max_completion_tokens: 800,
-      }),
-      AI_AUTOTAG_TIMEOUT_MS,
-      `OpenAI import autotag request timed out after ${AI_AUTOTAG_TIMEOUT_MS}ms.`,
-    );
-
-    const parsed = JSON.parse(response.choices[0]?.message?.content || '{}');
-    const results = normalizeAiAutotagResult(parsed, allowedTags, allowedItemIds);
-    await Promise.all(results.map((result) => prisma.importedItem.update({
-      where: { id: result.itemId },
-      data: { tagsJson: JSON.stringify(result.tags) },
-    })));
-    console.info(`[${requestId}] OpenAI request completed in ${Date.now() - startedAt}ms: import autotagging`, {
-      updatedItems: results.length,
-    });
-    return results.length;
-  } catch (error) {
-    console.warn(`[${requestId}] OpenAI request failed after ${Date.now() - startedAt}ms: import autotagging`, {
-      endpoint: 'import run autotagging',
-      openaiRequest: 'chat.completions.create',
-      provider: config.aiApiProvider,
-      baseURL: config.openaiBaseUrl || 'https://api.openai.com/v1',
-      model: config.openaiImportModel,
-      timeoutMs: AI_AUTOTAG_TIMEOUT_MS,
-      error: error instanceof Error ? error.message : 'Unknown autotagging error',
-    });
-    return 0;
-  }
-}
-
 function previewItems(items: unknown[], config: ImportAIConfig, rules: TagRule[]) {
   return items.slice(0, 5).map((item) => ({
     title: buildTitle(item, config),
@@ -831,49 +748,23 @@ function previewItems(items: unknown[], config: ImportAIConfig, rules: TagRule[]
 }
 
 async function generateAiConfig(sampleItems: unknown[]): Promise<ImportAIConfig> {
-  const fallback = normalizeConfig(null, sampleItems);
+  const sample = sampleItems[0];
+  const fields = Object.keys(flattenObject(sample));
   const requestId = createRequestId('import-config-ai');
-  const startedAt = Date.now();
-  try {
-    console.info(`[${requestId}] OpenAI request started: import config generation`);
-    const response = await withTimeout(
-      openai.chat.completions.create({
-        model: config.openaiImportModel,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: 'Return only JSON ImportAIConfig. Do not return code. Fields must reference flattened dot-paths from the sample.',
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              task: 'Analyze data sample and create safe import config.',
-              schema: {
-                entityType: 'string',
-                externalIdField: 'string|null',
-                titleFields: 'string[]',
-                descriptionFields: 'string[]',
-                fieldLabels: 'Record<string,string>',
-                importantFields: 'string[]',
-                ignoredFields: 'string[]',
-              },
-              sampleItems,
-            }).slice(0, 12000),
-          },
-        ],
-        ...compatibleChatTemperature(config.openaiImportModel, 0.1),
-        max_completion_tokens: 800,
-      }),
-      AI_CONFIG_TIMEOUT_MS,
-      `OpenAI import config request timed out after ${AI_CONFIG_TIMEOUT_MS}ms.`,
-    );
-    console.info(`[${requestId}] OpenAI request completed in ${Date.now() - startedAt}ms: import config generation`);
-    return normalizeConfig(JSON.parse(response.choices[0]?.message?.content || '{}'), sampleItems);
-  } catch (error) {
-    console.warn(`[${requestId}] OpenAI request failed after ${Date.now() - startedAt}ms: import config generation`, error);
-    return fallback;
-  }
+  const inferred = await inferImportConfig(sample, fields, async (system, payload, maxTokens) => {
+    const response = await withTimeout(openai.chat.completions.create({
+      model: config.openaiImportModel,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }],
+      ...compatibleChatTemperature(config.openaiImportModel, 0),
+      max_completion_tokens: maxTokens,
+    }, { maxRetries: 0, timeout: AI_CONFIG_TIMEOUT_MS }), AI_CONFIG_TIMEOUT_MS,
+      'Не удалось создать шаблон: истекло время ответа AI. Повторите анализ источника.');
+    if (response.choices[0]?.finish_reason !== 'stop') throw new Error('AI вернул неполный шаблон. Повторите анализ источника.');
+    console.info(`[${requestId}] Import template stage completed`);
+    return JSON.parse(response.choices[0]?.message?.content || '{}');
+  });
+  return normalizeConfig(inferred, sampleItems);
 }
 
 async function analyzeSourceUrl(url: string) {
@@ -930,6 +821,7 @@ function normalizeImportedItem(item: Prisma.ImportedItemGetPayload<{}>) {
     normalizedData: safeJsonParse(item.normalizedDataJson, {}),
     tags: safeJsonParse<string[]>(item.tagsJson, []),
     contentHash: item.contentHash,
+    isActive: item.isActive,
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
@@ -1173,7 +1065,7 @@ export async function handleListImports(req: Request, res: Response): Promise<vo
   const items = await prisma.importSource.findMany({
     where,
     include: {
-      _count: { select: { items: true } },
+      _count: { select: { items: { where: { isActive: true } } } },
       holding: { select: { name: true } },
       runs: { where: { status: 'running', finishedAt: null }, orderBy: { startedAt: 'desc' }, take: 1 },
     },
@@ -1190,7 +1082,7 @@ export async function handleListImportedItems(req: Request, res: Response): Prom
   const sourceWhere = await buildImportSourceWhereForRequest(req);
   const search = parseString(req.query.search);
   const tagFilters = parseTagFilters(req.query.tags);
-  const where: Prisma.ImportedItemWhereInput = {};
+  const where: Prisma.ImportedItemWhereInput = { isActive: true };
   if (sourceIds.length > 0) {
     where.importSourceId = { in: sourceIds };
   } else if (sourceId) {
@@ -1238,19 +1130,30 @@ export async function handleListImportedItems(req: Request, res: Response): Prom
 }
 
 export async function handleListImportedTags(req: Request, res: Response): Promise<void> {
-  const holdingId = await getRequestedHoldingFilter(req);
-  if (!holdingId) {
-    res.json({ tags: [] });
-    return;
+  const sourceWhere = await buildImportSourceWhereForRequest(req);
+  const sources = await prisma.importSource.findMany({ where: sourceWhere, select: { tagRulesJson: true } });
+  const tags = new Set(sources.flatMap(source => normalizeTagRules(safeJsonParse(source.tagRulesJson, []))
+    .filter(rule => rule.enabled).map(rule => rule.name)));
+  // Rules are available before the next run. Existing item tags also remain
+  // selectable, including historical tags whose rule has since been disabled.
+  let cursor: string | undefined;
+  for (;;) {
+    const items = await prisma.importedItem.findMany({
+      where: { isActive: true, importSource: sourceWhere },
+      select: { id: true, tagsJson: true },
+      orderBy: { id: 'asc' }, take: 1000,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    });
+    for (const item of items) {
+      const values = safeJsonParse<unknown>(item.tagsJson, []);
+      if (Array.isArray(values)) for (const value of values) {
+        if (typeof value === 'string' && value.trim()) tags.add(value.trim());
+      }
+    }
+    if (items.length < 1000) break;
+    cursor = items[items.length - 1].id;
   }
-  const items = await prisma.importedItem.findMany({
-    where: { importSource: { holdingId } },
-    select: { tagsJson: true },
-    take: 5000,
-  });
-  const tags = Array.from(new Set(items.flatMap((item) => safeJsonParse<string[]>(item.tagsJson, []))))
-    .sort((a, b) => a.localeCompare(b, 'ru'));
-  res.json({ tags });
+  res.json({ tags: [...tags].sort((a, b) => a.localeCompare(b, 'ru')) });
 }
 
 export async function handleGetImport(req: Request, res: Response): Promise<void> {
@@ -1264,7 +1167,7 @@ export async function handleGetImport(req: Request, res: Response): Promise<void
   const source = await prisma.importSource.findUnique({
     where: { id },
     include: {
-      _count: { select: { items: true } },
+      _count: { select: { items: { where: { isActive: true } } } },
       holding: { select: { name: true } },
       runs: { where: { status: 'running', finishedAt: null }, orderBy: { startedAt: 'desc' }, take: 1 },
     },
@@ -1274,7 +1177,7 @@ export async function handleGetImport(req: Request, res: Response): Promise<void
     return;
   }
   const [items, runs] = await Promise.all([
-    prisma.importedItem.findMany({ where: { importSourceId: id }, orderBy: { updatedAt: 'desc' }, take: 30 }),
+    prisma.importedItem.findMany({ where: { importSourceId: id, isActive: true }, orderBy: { updatedAt: 'desc' }, take: 30 }),
     prisma.importRun.findMany({ where: { importSourceId: id }, orderBy: { startedAt: 'desc' }, take: 20 }),
   ]);
   res.json({
@@ -1327,12 +1230,12 @@ export async function handleCreateImport(req: Request, res: Response): Promise<v
       aiConfigJson: JSON.stringify(aiConfig),
       tagRulesJson: JSON.stringify(tagRules),
     },
-    include: { _count: { select: { items: true } }, holding: { select: { name: true } } },
+    include: { _count: { select: { items: { where: { isActive: true } } } }, holding: { select: { name: true } } },
   });
   await runImport(created.id);
   const createdWithItems = await prisma.importSource.findUnique({
     where: { id: created.id },
-    include: { _count: { select: { items: true } }, holding: { select: { name: true } } },
+    include: { _count: { select: { items: { where: { isActive: true } } } }, holding: { select: { name: true } } },
   });
   res.status(201).json({ item: normalizeImportSource(createdWithItems || created) });
 }
@@ -1349,6 +1252,18 @@ export async function handleUpdateImport(req: Request, res: Response): Promise<v
   const data: Prisma.ImportSourceUpdateInput = {};
   if (body.name != null) data.name = parseString(body.name) || undefined;
   if (body.url != null) data.url = assertSafeSourceUrl(body.url);
+  if (body.format != null) {
+    if (!['json', 'xml', 'csv'].includes(String(body.format))) {
+      res.status(400).json({ error: 'Некорректный формат источника.' });
+      return;
+    }
+    data.format = String(body.format);
+  }
+  if (body.itemsPath != null) {
+    const path = parseString(body.itemsPath);
+    if (!path) { res.status(400).json({ error: 'Путь элементов обязателен.' }); return; }
+    data.itemsPath = path;
+  }
   if (body.status != null) {
     const status = parseString(body.status);
     if (!status || !['active', 'paused', 'error'].includes(status)) {
@@ -1388,7 +1303,7 @@ export async function handleUpdateImport(req: Request, res: Response): Promise<v
   const updated = await prisma.importSource.update({
     where: { id },
     data,
-    include: { _count: { select: { items: true } }, holding: { select: { name: true } } },
+    include: { _count: { select: { items: { where: { isActive: true } } } }, holding: { select: { name: true } } },
   });
   res.json({ item: normalizeImportSource(updated) });
 }
@@ -1422,16 +1337,25 @@ export async function runImport(importSourceId: string) {
     const text = await fetchSourceText(source.url);
     await assertNotCancelled();
     const format = source.format as ImportFormat;
+    if (format === 'xml' && !isCompleteXmlDocument(text)) throw new Error('XML импорта повреждён или загружен не полностью. Предыдущая выборка сохранена.');
     const xmlItems = format === 'xml' ? extractXmlItemsByPath(text, source.itemsPath, MAX_RUN_ITEMS) : null;
     const parsed = xmlItems ? null : parseSource(text, format);
     const rawItems = xmlItems ? xmlItems.items : getByPath(parsed, source.itemsPath);
+    if (!Array.isArray(rawItems)) throw new Error('По указанному пути импорта не найден массив записей. Предыдущая выборка сохранена.');
     const totalRawItems = xmlItems?.totalItems ?? (Array.isArray(rawItems) ? rawItems.length : 0);
     const items = Array.isArray(rawItems) ? rawItems.slice(0, MAX_RUN_ITEMS) : [];
     const config = safeJsonParse<ImportAIConfig>(source.aiConfigJson, normalizeConfig(null, []));
+    config.descriptionTemplate = normalizeDescriptionTemplate(config.descriptionTemplate);
+    if (config.descriptionTemplate && items.length) {
+      const available = new Set(items.flatMap(item => Object.keys(flattenObject(item))));
+      if (config.titleFields.some(field => !available.has(field))) {
+        throw new Error('Структура источника изменилась. Обновите шаблон описания в настройках импорта.');
+      }
+    }
     const rules = normalizeTagRules(safeJsonParse(source.tagRulesJson, []));
     let createdItems = 0;
     let updatedItems = 0;
-    const processedItemIds: string[] = [];
+    const seenItemIds: string[] = [];
     for (const item of items) {
       await assertNotCancelled();
       const normalizedData = flattenObject(item);
@@ -1457,9 +1381,10 @@ export async function runImport(importSourceId: string) {
             normalizedDataJson: JSON.stringify(normalizedData),
             tagsJson: JSON.stringify(tags),
             contentHash,
+            isActive: true,
           },
         });
-        if (processedItemIds.length < MAX_AI_AUTOTAG_ITEMS) processedItemIds.push(updated.id);
+        seenItemIds.push(updated.id);
         updatedItems += 1;
       } else {
         const created = await prisma.importedItem.create({
@@ -1474,23 +1399,33 @@ export async function runImport(importSourceId: string) {
             contentHash,
           },
         });
-        if (processedItemIds.length < MAX_AI_AUTOTAG_ITEMS) processedItemIds.push(created.id);
+        seenItemIds.push(created.id);
         createdItems += 1;
       }
     }
     await assertNotCancelled();
-    await applyAiAutotagsToImportedItems(importSourceId, processedItemIds, rules);
-    await assertNotCancelled();
-    const finished = await prisma.importRun.update({
-      where: { id: run.id },
-      data: {
-        status: 'success',
-        finishedAt: new Date(),
-        totalItems: items.length,
-        createdItems,
-        updatedItems,
-        skippedItems: Math.max(0, totalRawItems - items.length),
-      },
+    const finished = await prisma.$transaction(async (tx) => {
+      const current = await tx.importRun.findUnique({ where: { id: run.id }, select: { status: true } });
+      if (current?.status === 'cancelled') throw new Error('IMPORT_RUN_CANCELLED');
+      // Only a complete successful snapshot proves an old row disappeared.
+      // Keep historical rows for existing call references; exclude them from new selections.
+      if (totalRawItems === items.length) {
+        await tx.importedItem.updateMany({
+          where: { importSourceId, isActive: true, id: { notIn: seenItemIds } },
+          data: { isActive: false },
+        });
+      }
+      return tx.importRun.update({
+        where: { id: run.id },
+        data: {
+          status: 'success',
+          finishedAt: new Date(),
+          totalItems: items.length,
+          createdItems,
+          updatedItems,
+          skippedItems: Math.max(0, totalRawItems - items.length),
+        },
+      });
     });
     await prisma.importSource.update({
       where: { id: importSourceId },
@@ -1577,7 +1512,7 @@ async function runDueScheduledImports(): Promise<void> {
       });
     }
   } catch (error) {
-    console.error('[imports/scheduler] tick failed:', error instanceof Error ? error.message : error);
+    reportError(error, { task: '[imports/scheduler] tick failed' });
   } finally {
     importSchedulerTickRunning = false;
   }

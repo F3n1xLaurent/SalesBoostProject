@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openai } from '../lib/openaiClient';
+import { reportExampleHash } from '../voice/reportExampleReview';
 import {
   ensureFindingBetterExamples,
   ensureRecommendationFindingCoverage,
+  normalizeStoredUnifiedCallReport,
   normalizeUnifiedCallReport,
 } from '../voice/unifiedCallReport';
 
@@ -11,6 +13,122 @@ afterEach(() => {
 });
 
 describe('unified call report normalization', () => {
+  it('uses the whole manager reply for future-fact validation, stopping before the client', () => {
+    const quote = 'Будем ждать вас завтра утром.';
+    const sms = 'Адрес отправлю в СМС. Удобно получить на этот номер?';
+    const example = 'Будем ждать вас завтра утром. Адрес отправлю в СМС. Удобно получить на этот номер?';
+    const transcript = [
+      { role: 'manager' as const, text: quote },
+      { role: 'manager' as const, text: sms },
+      { role: 'client' as const, text: 'Да, удобно получить на этот номер. Приеду с дочерью.' },
+    ];
+    const normalize = (betterExample: string) => normalizeUnifiedCallReport({
+      totalScore: 80, categories: [], keyFindings: [], recommendations: [],
+      dialog: [{ role: 'manager', text: quote, mark: 'normal', comment: 'Уточните способ отправки.', betterExample }],
+    }, { totalScore: 80, transcript });
+    expect(normalize(example)?.dialog[0].betterExample).toBe(example);
+    expect(normalize(`${example} Приезжайте с дочерью.`)?.dialog[0].betterExample).toBeNull();
+  });
+
+  it('removes a stored positive mark and approved coaching example from corrupt ASR on read', () => {
+    const quote = 'зовут أولى';
+    const example = 'Меня зовут [имя], компания «Тест».';
+    const stored = { totalScore: 83, summary: 'Сохранённый отчёт.',
+      dialog: [{ role: 'manager', text: quote, mark: 'positive', comment: 'Менеджер представился по имени.', betterExample: example }],
+      exampleReviews: [{ turnIndex: 0, status: 'pass', exampleHash: reportExampleHash(example), issues: [] }],
+    };
+    const before = JSON.stringify(stored);
+    const create = vi.spyOn(openai.chat.completions, 'create').mockRejectedValue(new Error('Read must not invoke AI'));
+    const report = normalizeStoredUnifiedCallReport(stored, { totalScore: 83, transcript: [{ role: 'manager', text: quote }] });
+    expect(report?.dialog[0]).toMatchObject({ text: quote, mark: null, betterExample: null });
+    expect(report?.dialog[0].comment).toContain('распознан ненадёжно');
+    expect(report?.exampleReviews).toEqual([]);
+    expect(report?.totalScore).toBe(83);
+    expect(JSON.stringify(stored)).toBe(before);
+    expect(create).not.toHaveBeenCalled();
+  });
+  it('does not coach or grade a semantically unreliable ASR fragment', () => {
+    const quote = 'Отличные тумбы.';
+    const report = normalizeUnifiedCallReport({ totalScore: 70,
+      keyFindings: [{ problemTitle: 'Ушёл от вопроса клиента / не дал прямого ответа', importance: 'Важно', category: 'Продукт', quote,
+        comment: 'Менеджер ответил неуместным комплиментом.', betterExample: 'Понял вас.' }],
+      dialog: [{ role: 'manager', text: quote, mark: 'negative', comment: 'Неуместный комплимент.' }],
+    }, { totalScore: 70, transcript: [{ role: 'manager', text: quote }], evaluation: {
+      transcription_uncertainties: [{ turnIndex: 0, quote, token: quote, reason: 'Контекстное распознавание сомнительно.' }],
+    } });
+    expect(report?.keyFindings).toEqual([]);
+    expect(report?.dialog[0]).toMatchObject({ mark: null, betterExample: null });
+    expect(report?.dialog[0].comment).toContain('распознан ненадёжно');
+  });
+  it.each([
+    { source: 'call' as const, score: 0 },
+    { source: 'call' as const, score: 2 },
+    { source: 'trainer' as const, score: 50 },
+  ])('opens stored $source reports with score $score without AI repair or mutation', ({ source, score }) => {
+    const create = vi.spyOn(openai.chat.completions, 'create').mockImplementation(() => {
+      throw new Error('Reading a stored report must not call AI');
+    });
+    const transcript = [
+      { role: 'manager' as const, text: 'Алло.' },
+      { role: 'client' as const, text: 'Здравствуйте. Меня зовут Алексей.' },
+    ];
+    const stored = {
+      source,
+      totalScore: score,
+      summary: 'Сохранённое резюме разговора.',
+      keyFindings: [{
+        problemTitle: 'Не представился / не назвал компанию',
+        importance: 'Важно',
+        category: 'Контакт',
+        quote: 'Алло.',
+        comment: 'Не представился.',
+        betterExample: 'Здравствуйте! Меня зовут Алексей, компания Автомир.',
+      }],
+    };
+    const original = JSON.stringify(stored);
+    const fallback = { source, totalScore: score, transcript };
+    // Reproduces the read-time rejection that previously triggered an awaited AI request.
+    expect(normalizeUnifiedCallReport(stored, fallback)?.keyFindings[0].betterExample).toBe('');
+
+    const report = normalizeStoredUnifiedCallReport(stored, fallback);
+
+    expect(report?.totalScore).toBe(score);
+    expect(report?.summary).toBe(stored.summary);
+    expect(report?.source).toBe(source);
+    expect(report?.keyFindings[0].betterExample).toBe(
+      'Здравствуйте! Меня зовут [имя], компания [название компании]. Чем могу вам помочь?',
+    );
+    expect(normalizeStoredUnifiedCallReport(stored, fallback)).toEqual(report);
+    expect(normalizeStoredUnifiedCallReport(report, fallback)).toEqual(report);
+    expect(JSON.stringify(stored)).toBe(original);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('keeps missing reports missing instead of triggering read-time generation', () => {
+    expect(normalizeStoredUnifiedCallReport(null, { totalScore: 0, transcript: [] })).toBeNull();
+  });
+
+  it('fills a missing inspection example locally without inventing the list of works', () => {
+    const transcript = [
+      { role: 'client' as const, text: 'Что входит в проверку автомобиля?' },
+      { role: 'manager' as const, text: 'Машина прошла проверку.' },
+    ];
+    const report = normalizeStoredUnifiedCallReport({
+      totalScore: 65,
+      keyFindings: [{
+        problemTitle: 'Презентация не структурирована, нет акцента на выгодах',
+        importance: 'Важно',
+        category: 'Продукт',
+        quote: transcript[1].text,
+        comment: 'Не рассказал, что входит в проверку.',
+        betterExample: 'Что для вас важнее всего?',
+      }],
+    }, { totalScore: 65, transcript });
+    expect(report?.keyFindings[0].betterExample).toBe(
+      'Машина прошла проверку. Я уточню полный перечень работ по этой проверке и перечислю его вам, чтобы не пропустить важное.',
+    );
+  });
+
   it('uses calculated trainer scores and falls back to evaluator recommendations', () => {
     const report = normalizeUnifiedCallReport(
       {
@@ -179,7 +297,7 @@ describe('unified call report normalization', () => {
     });
   });
 
-  it('anchors an incomplete introduction finding to the opening manager line', () => {
+  it('rejects a misplaced introduction quote instead of moving its defect to another reply', () => {
     const opening = 'Да, добрый день. В наличии есть. Подскажите, что вас интересует?';
     const unrelatedLaterLine = 'Этот автомобиль прошёл юридическую проверку и диагностику.';
     const report = normalizeUnifiedCallReport(
@@ -208,10 +326,10 @@ describe('unified call report normalization', () => {
       },
     );
 
-    expect(report?.keyFindings[0]?.quote).toBe(opening);
+    expect(report?.keyFindings).toHaveLength(0);
   });
 
-  it('does not attach a better example to a normal manager reply', () => {
+  it('does not accept a generic paraphrase as an improvement to a normal manager reply', () => {
     const managerReply = 'Алексей, я вас понимаю. Эта модель даёт больше комфорта в ежедневных поездках.';
     const report = normalizeUnifiedCallReport(
       {
@@ -233,7 +351,7 @@ describe('unified call report normalization', () => {
     expect(report?.dialog[0]?.betterExample).toBeNull();
   });
 
-  it('adds confirmed findings to weaknesses and lowers a contradictory perfect category', () => {
+  it('adds confirmed findings to weaknesses without applying a second report-layer score penalty', () => {
     const quote = 'Автомобиль комфортный и просторный.';
     const report = normalizeUnifiedCallReport(
       {
@@ -258,12 +376,12 @@ describe('unified call report normalization', () => {
     );
 
     expect(report?.weaknesses.join(' ')).toContain('Презентация не структурирована');
-    expect(report?.categories.find((item) => item.name === 'Продукт')?.score).toBeLessThan(100);
+    expect(report?.categories.find((item) => item.name === 'Продукт')?.score).toBe(100);
     expect(report?.categories.find((item) => item.name === 'Продукт')?.comment)
       .toBe('Менеджер перечислил свойства без связи с задачами клиента.');
   });
 
-  it('deduplicates two findings on one manager reply and aligns its mark with the finding', () => {
+  it('keeps distinct problems sharing one improved answer and aligns the turn with all findings', () => {
     const quote = 'Автомобиль прошёл проверку, всё хорошо.';
     const report = normalizeUnifiedCallReport({
       totalScore: 65,
@@ -290,10 +408,12 @@ describe('unified call report normalization', () => {
       { role: 'manager', text: quote },
     ] });
 
-    expect(report?.keyFindings).toHaveLength(1);
+    expect(report?.keyFindings).toHaveLength(2);
     expect(report?.dialog[1]).toMatchObject({
-      mark: 'negative', comment: 'Менеджер не объяснил, что проверяли.',
+      mark: 'negative',
     });
+    expect(report?.dialog[1].comment).toContain('Менеджер не объяснил, что проверяли.');
+    expect(report?.dialog[1].comment).toContain('Не перечислил выполненные работы.');
   });
 
   it('keeps distinct manager errors from the same reply as separate findings', () => {
@@ -423,7 +543,8 @@ describe('unified call report normalization', () => {
     }, { totalScore: 70, transcript: [{ role: 'manager', text: quote }] });
 
     expect(report?.keyFindings).toEqual([]);
-    expect(report?.dialog[0]).toMatchObject({ mark: null, comment: null, betterExample: null });
+    expect(report?.dialog[0]).toMatchObject({ mark: null, betterExample: null });
+    expect(report?.dialog[0].comment).toContain('распознан ненадёжно');
   });
 
   it('does not mark every repeated identical manager phrase as a negative finding', () => {
@@ -594,7 +715,7 @@ describe('unified call report normalization', () => {
 
     expect(create).toHaveBeenCalledTimes(2);
     expect(repaired.keyFindings[0]?.betterExample)
-      .toBe('Подскажите, пожалуйста, что для вас особенно важно при выборе?');
+      .toBe('Да, предложение актуально. Подскажите, пожалуйста, что для вас особенно важно при выборе?');
   });
 
   it('does not replace a direct question about inspection works with a counter-question', async () => {
@@ -628,7 +749,7 @@ describe('unified call report normalization', () => {
       messages: expect.arrayContaining([expect.objectContaining({
         content: expect.stringContaining('диагностика двигателя и ходовой части'),
       })]),
-    }));
+    }), expect.objectContaining({ timeout: 120_000, maxRetries: 0 }));
   });
 
   it('rejects a multi-sentence deflection instead of an answer about inspection works', async () => {
@@ -670,7 +791,7 @@ describe('unified call report normalization', () => {
     expect(statementOnly?.keyFindings[0]?.betterExample).toBe('');
   });
 
-  it('does not keep a perfect category score when its comment contains a concern', () => {
+  it('preserves the calculated category score even when the model comment contains a concern', () => {
     const report = normalizeUnifiedCallReport(
       {
         totalScore: 100,
@@ -683,7 +804,7 @@ describe('unified call report normalization', () => {
       { totalScore: 100, transcript: [] },
     );
 
-    expect(report?.categories.find((item) => item.name === 'Продукт')?.score).toBe(95);
+    expect(report?.categories.find((item) => item.name === 'Продукт')?.score).toBe(100);
     expect(report?.categories.find((item) => item.name === 'Контакт')?.score).toBe(100);
   });
 
@@ -741,7 +862,7 @@ describe('unified call report normalization', () => {
     expect(JSON.stringify(report?.weaknesses)).not.toContain(criterionId);
   });
 
-  it('does not build strengths from checklist evidence on a negatively marked dialog turn', () => {
+  it('credits the correct introduction separately from a negative unanswered-question mark', () => {
     const quote = 'Добрый день, меня зовут Анна, компания «Сальса».';
     const report = normalizeUnifiedCallReport(
       {
@@ -763,7 +884,7 @@ describe('unified call report normalization', () => {
     );
 
     expect(report?.dialog[0]?.mark).toBe('negative');
-    expect(report?.strengths).toEqual([]);
+    expect(report?.strengths).toEqual(['Менеджер поздоровался.', 'Менеджер назвал компанию.']);
   });
 
   it('keeps checklist strengths evidenced by a positively marked dialog turn', () => {
@@ -789,7 +910,7 @@ describe('unified call report normalization', () => {
     expect(report?.strengths).toContain('Менеджер поздоровался и представился.');
   });
 
-  it('does not let a short positive fragment validate evidence from a negative turn', () => {
+  it('credits an actual introduction in a negative turn without relying on the short positive fragment', () => {
     const negativeQuote = 'Добрый день, меня зовут Анна, я представляю компанию «Сальса».';
     const report = normalizeUnifiedCallReport(
       {
@@ -815,10 +936,10 @@ describe('unified call report normalization', () => {
       },
     );
 
-    expect(report?.strengths).not.toContain('Менеджер поздоровался и представился.');
+    expect(report?.strengths).toContain('Менеджер поздоровался и представился.');
   });
 
-  it('does not accept ambiguous evidence repeated in positive and negative turns', () => {
+  it('credits an actual repeated introduction independently of whole-turn marks', () => {
     const repeatedQuote = 'Добрый день, меня зовут Анна.';
     const report = normalizeUnifiedCallReport(
       {
@@ -847,7 +968,7 @@ describe('unified call report normalization', () => {
       },
     );
 
-    expect(report?.strengths).not.toContain('Менеджер поздоровался и представился.');
+    expect(report?.strengths).toContain('Менеджер поздоровался и представился.');
   });
 
   it('deduplicates semantically equivalent findings and checklist weaknesses', () => {
@@ -903,7 +1024,7 @@ describe('unified call report normalization', () => {
     expect(report?.weaknesses).toEqual([
       'Не уточнил запрос клиента: Менеджер не уточнил, какой именно автомобиль интересует клиента.',
       'Презентация не структурирована, нет акцента на выгодах: Менеджер не связал характеристики с потребностями клиента.',
-      'Не предложил следующий шаг: Менеджер не согласовал конкретный последующий контакт.',
+      'Не договорился о повторном контакте: Менеджер не согласовал конкретный последующий контакт.',
       'Выявление потребностей: В стенограмме нет подтверждающей реплики менеджера.',
     ]);
   });

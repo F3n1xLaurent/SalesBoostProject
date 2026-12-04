@@ -1,8 +1,13 @@
+import { reportError } from '../monitoring/reportError';
+import { recordRequestEvent } from '../analytics/requestEvent';
+import { assertCompanyModule, BillingAccessError } from '../billing/access';
 import type { Request, Response } from 'express';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db';
-import { addCall, setVoxSessionId } from './callHistory';
-import { startVoiceCall } from './startVoiceCall';
+import { randomUUID } from 'node:crypto';
+import { PipecatCapacityError, PipecatLaunchUncertainError } from './productionPipecat';
+import { markCallPlanLaunchFailed, prepareCallPlanTelephony, resolveCallPlanTelephonyProvider } from './callPlanTelephony';
+import { resolveCustomerVoiceForProfile } from './customerVoiceSelection';
 import {
   buildCallTargetLocationSection,
   buildCustomerScenarioPromptCore,
@@ -830,6 +835,7 @@ export async function handleCreateCallPlan(req: Request, res: Response): Promise
     const data = parsePlanPayload((req.body || {}) as Record<string, unknown>, holdingId);
     await assertPlanReferences(holdingId, data);
     const created = await prisma.callPlan.create({ data });
+    recordRequestEvent(req, { eventName: 'call_plan_created', companyId: holdingId, targetType: 'company', targetId: holdingId, deduplicationKey: `call_plan_created:${created.id}`, properties: { plan_id: created.id, script_id: created.scriptId, frequency: created.frequency, target_type: created.targetType === 'dealerships' ? 'branches' : 'employees', targets_count: JSON.parse(created.targetIdsJson).length } });
     res.status(201).json({ item: normalizePlan(created) });
   } catch (error) {
     res.status(error instanceof Error && error.message.includes('доступ') ? 403 : 400).json({ error: error instanceof Error ? error.message : 'Не удалось создать план прозвона.' });
@@ -874,6 +880,7 @@ async function buildCallPlanTargets(plan: Prisma.CallPlanGetPayload<{}>) {
     dealershipName: string;
     dealershipCity: string | null;
     dealershipAddress: string | null;
+    visitSchedule: VisitSchedule;
   }> = [];
   if (scope === 'employees' || scope === 'all') {
     const employeeTypeId = plan.employeePhoneNumberTypeId ?? plan.phoneNumberTypeId;
@@ -910,6 +917,7 @@ async function buildCallPlanTargets(plan: Prisma.CallPlanGetPayload<{}>) {
           dealershipName: employee.dealership.name,
           dealershipCity: employee.dealership.city,
           dealershipAddress: employee.dealership.address,
+          visitSchedule: dealershipVisitSchedule(employee.dealership),
         });
       }
     }
@@ -930,6 +938,7 @@ async function buildCallPlanTargets(plan: Prisma.CallPlanGetPayload<{}>) {
           dealershipName: dealership.name,
           dealershipCity: dealership.city,
           dealershipAddress: dealership.address,
+          visitSchedule: dealershipVisitSchedule(dealership),
         });
       }
     }
@@ -937,13 +946,34 @@ async function buildCallPlanTargets(plan: Prisma.CallPlanGetPayload<{}>) {
   return targets;
 }
 
-async function pickImportedSampleForScript(script: Prisma.CallScriptGetPayload<{}>) {
-  const dataCondition = safeJsonParse<{ holdingId?: string | null; tags?: string[] }>(script.dataConditionJson, { holdingId: script.holdingId, tags: [] });
-  const tags = Array.isArray(dataCondition.tags) ? dataCondition.tags.map(String).filter(Boolean) : [];
-  const where: Prisma.ImportedItemWhereInput = { importSource: { holdingId: script.holdingId } };
+type CallScriptDataSelection = Pick<Prisma.CallScriptGetPayload<{}>, 'dataConditionJson'>;
+
+function callScriptSelectionTags(script: CallScriptDataSelection): string[] {
+  const condition = safeJsonParse<{ tags?: unknown } | null>(script.dataConditionJson, null);
+  if (!condition || typeof condition !== 'object' || Array.isArray(condition)
+    || (condition.tags !== undefined && (!Array.isArray(condition.tags)
+      || condition.tags.some(tag => typeof tag !== 'string' || !tag.trim())))) {
+    throw new Error('Некорректные условия выборки скрипта. Сохраните теги выборки заново.');
+  }
+  return Array.isArray(condition.tags) ? [...new Set(condition.tags.map(tag => tag.trim()))] : [];
+}
+
+/** A configured selection must never silently become a need-only call. */
+export function assertCallScriptDataSelection(script: CallScriptDataSelection, importedItemId: string | null): void {
+  const tags = callScriptSelectionTags(script);
+  if (tags.length && !importedItemId) {
+    throw new Error(`Для тегов выборки «${tags.join('», «')}» не выбран объект. Проверьте фид и пересоздайте задание звонка.`);
+  }
+}
+
+export async function pickImportedSampleForScript(script: Prisma.CallScriptGetPayload<{}>) {
+  const tags = callScriptSelectionTags(script);
+  // The editor shows zero selected records when no tags are chosen. Do not
+  // inject a random company item into an otherwise need-based scenario.
+  if (tags.length === 0) return null;
+  const where: Prisma.ImportedItemWhereInput = { isActive: true, importSource: { holdingId: script.holdingId } };
   const pageSize = 500;
   let offset = 0;
-  let fallback: Prisma.ImportedItemGetPayload<{}> | null = null;
 
   while (offset < 10000) {
     const candidates = await prisma.importedItem.findMany({
@@ -953,19 +983,17 @@ async function pickImportedSampleForScript(script: Prisma.CallScriptGetPayload<{
       skip: offset,
     });
     if (candidates.length === 0) break;
-    if (!fallback) fallback = candidates[0] ?? null;
-    if (tags.length === 0) return pickRandom(candidates);
 
     const matched = candidates.filter((item) => {
-      const itemTags = safeJsonParse<string[]>(item.tagsJson, []);
-      return tags.every((tag) => itemTags.includes(tag));
+      const itemTags = safeJsonParse<unknown>(item.tagsJson, []);
+      return Array.isArray(itemTags) && tags.every((tag) => itemTags.includes(tag));
     });
     if (matched.length > 0) return pickRandom(matched);
     if (candidates.length < pageSize) break;
     offset += pageSize;
   }
 
-  return tags.length === 0 ? fallback : null;
+  throw new Error(`Не найден активный объект со всеми тегами: «${tags.join('», «')}». Звонок без выбранного объекта не запускается.`);
 }
 
 export type RealtimeCallPromptProfile = Pick<
@@ -976,7 +1004,7 @@ export type RealtimeCallPromptProfile = Pick<
 export type RealtimeCallPromptScript = Pick<
   Prisma.CallScriptGetPayload<{}>,
   'context' | 'objectionsJson' | 'questionsJson' | 'successCriteriaJson'
->;
+> & { name?: string | null };
 
 export type RealtimeCallPromptItem = Pick<Prisma.ImportedItemGetPayload<{}>, 'title' | 'description'>;
 
@@ -1013,6 +1041,7 @@ export function buildRealtimeCallPrompt(input: {
     replyLength,
     communicationStyle,
     context,
+    scriptTitle: input.script.name,
     itemTitle,
     itemDescription,
     voiceName: input.customerVoiceName,
@@ -1034,7 +1063,9 @@ export function buildRealtimeCallPrompt(input: {
   return withRealtimeCallGuardrails([
     targetLocationSection,
     '=== РОЛЬ (КРИТИЧНО) ===',
+    'Произноси марку и модель по-человечески: BMW 5-series — «БМВ пятой серии», а при неформальной манере — «бэха-пятёрка» («по поводу бэхи-пятёрки»); Toyota RAV4 — «Тойота Рав четыре». Допускаются привычные однозначные разговорные названия, сохраняющие модель/серию. Склоняй название по месту, не читай каталожные индексы и не выдумывай прозвища.',
     'Ты — ПОКУПАТЕЛЬ (клиент), который САМ ЗВОНИТ сотруднику компании по конкретному предложению/данным из выборки. На другом конце провода — СОТРУДНИК/МЕНЕДЖЕР. Ты тестируешь: насколько хорошо он общается, даёт информацию, отвечает на вопросы, отрабатывает возражения и доводит до следующего шага.',
+    'При первом описании автомобиля назови разговорную марку и модель, добавь цвет и короткое обозначение двигателя (объём и/или топливо), если они явно есть у выбранного автомобиля в выборке. Например: «по поводу чёрной бэхи-пятёрки, двухлитровой бензиновой». Если известен только цвет — «по поводу чёрной бэхи-пятёрки»; неизвестные цвет или двигатель пропускай. При повторном упоминании достаточно марки/модели или цвета, не повторяй всё описание каждый раз. Полное название модификации, мощность, коробку, привод, комплектацию и год сохраняй для понимания, не перечисляй без вопроса. Если сотрудник уточняет модификацию, ответь коротким запрошенным признаком, например «автомат»; на несколько явных вопросов ответь кратко на каждый. Не определяй двигатель по индексу вроде 520i и не переноси характеристики другой машины из легенды. Говори естественно, без обязательного жаргона.',
     'Ты НИКОГДА не сотрудник и не менеджер. Запрещено говорить фразы менеджера: «Слушаю вас», «Для чего вам нужно?», «Какой у вас бюджет?», «Понял, вам важно…». Ты — клиент: отвечаешь на вопросы о себе и задаёшь вопросы по предложению, условиям, деталям и следующему шагу.',
     'Формируй ответы не как письменный текст, а как текст, предназначенный для озвучивания. Если слово может быть неправильно произнесено TTS - напиши его в фонетически более удобной форме для сохранения естественного звучания (например, ударение пишется большой буквой, скажем "перспектИва"). Задавая вопросы формулируй их по разному, чтобы звучало как реальный диалог, а не как анкета.',
     '',
@@ -1048,6 +1079,10 @@ export function buildRealtimeCallPrompt(input: {
 '=== РОЛЬ (КРИТИЧНО) ===',
 '',
 'Ты всегда ПОКУПАТЕЛЬ/КЛИЕНТ, который сам звонит сотруднику компании по конкретному предложению.',
+'',
+'Ты инициатор ИСХОДЯЩЕГО звонка. Запрещено спрашивать сотрудника «по какому вопросу звонок?», «зачем вы звоните?», «чем могу помочь?» или «что вас интересует?». Эти фразы принадлежат принимающей стороне.',
+'',
+'Если сотрудник спрашивает, по какому вопросу ты звонишь, кратко повтори собственную причину звонка из сценария.',
 '',
 'Никогда не переходи в роль менеджера, продавца, оператора, консультанта, секретаря или другого сотрудника компании.',
 '',
@@ -1337,20 +1372,16 @@ export function buildRealtimeCallPrompt(input: {
   ].join('\n'));
 }
 
-async function resolveCustomerVoiceForProfile(
+async function resolvePlanCustomerVoiceForProfile(
   profile: Pick<Prisma.CallCustomerProfileGetPayload<{}>, 'voiceId'> | null,
 ) {
-  if (!profile?.voiceId) return null;
-  return prisma.callCustomerVoice.findFirst({
-    where: { id: profile.voiceId, isDeleted: false, isEnabled: true },
-    select: { id: true, name: true, elevenLabsCode: true },
-  });
+  return resolveCustomerVoiceForProfile(profile, resolveCallPlanTelephonyProvider() !== 'elevenlabs_agent');
 }
 
 async function resolveScheduledCallCustomerVoice(
   call: Prisma.CallPlanCallGetPayload<{ include: { plan: true } }>,
 ) {
-  if (!call.profileId) return null;
+  if (!call.profileId) return resolvePlanCustomerVoiceForProfile(null);
   const profile = await prisma.callCustomerProfile.findFirst({
     where: {
       id: call.profileId,
@@ -1358,7 +1389,7 @@ async function resolveScheduledCallCustomerVoice(
     },
     select: { voiceId: true },
   });
-  return resolveCustomerVoiceForProfile(profile);
+  return resolvePlanCustomerVoiceForProfile(profile);
 }
 
 async function buildScheduledCallContext(plan: Prisma.CallPlanGetPayload<{}>) {
@@ -1434,9 +1465,10 @@ async function createScheduledPlanCall(
   dayKey: string,
   minMinutes: number,
   toMinutes: number,
+  immediate = false,
 ): Promise<Prisma.CallPlanCallGetPayload<{}>> {
   const profile = pickRandom(context.profiles);
-  const customerVoice = await resolveCustomerVoiceForProfile(profile);
+  const customerVoice = await resolvePlanCustomerVoiceForProfile(profile);
   const prompt = buildRealtimeCallPrompt({
     script: context.script,
     profile,
@@ -1449,11 +1481,11 @@ async function createScheduledPlanCall(
       address: target.dealershipAddress,
     },
   });
-  const scheduledAt = timezoneDateTime(dayKey, randomIntInclusive(minMinutes, toMinutes), plan.timezoneOffsetMinutes ?? DEFAULT_TIMEZONE_OFFSET_MINUTES);
+  const scheduledAt = immediate ? new Date() : timezoneDateTime(dayKey, randomIntInclusive(minMinutes, toMinutes), plan.timezoneOffsetMinutes ?? DEFAULT_TIMEZONE_OFFSET_MINUTES);
   return prisma.callPlanCall.create({
     data: {
       planId: plan.id,
-      callId: scheduledCallId(plan.id, target.phoneNumber.id, dayKey),
+      callId: immediate ? 'manual-pipecat-' + randomUUID() : scheduledCallId(plan.id, target.phoneNumber.id, dayKey),
       employeeId: target.employee?.id ?? null,
       employeeName: target.employee?.fullName ?? null,
       dealershipId: target.dealershipId,
@@ -1488,7 +1520,7 @@ async function rebuildPendingCallPlanSchedule(plan: Prisma.CallPlanGetPayload<{}
   await ensureCallPlanScheduleForDate(plan, now);
 }
 
-async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ include: { plan: true } }>): Promise<void> {
+async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ include: { plan: true } }>): Promise<void | false> {
   console.log('[call-plan-scheduler] launch scheduled call', {
     callPlanCallId: call.id,
     planId: call.planId,
@@ -1505,6 +1537,7 @@ async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ inc
     return;
   }
 
+  let prepared: Awaited<ReturnType<typeof prepareCallPlanTelephony>> | null = null;
   try {
     const eligibility = await validateScheduledPlanCall(call);
     if (!eligibility.allowed) {
@@ -1525,12 +1558,21 @@ async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ inc
       });
       return;
     }
+    // Previously queued jobs may have been built without inventory. Keep
+    // valid saved prompts intact, but reject a missing configured selection
+    // before allocating audio or preparing any telephone call.
+    const script = await prisma.callScript.findFirst({
+      where: { id: call.scriptId, holdingId: call.plan.holdingId },
+      select: { dataConditionJson: true },
+    });
+    if (!script) throw new Error('Скрипт задания звонка не найден. Пересоздайте задание.');
+    assertCallScriptDataSelection(script, call.importedItemId);
     const [phoneNumberSource, targetDealership] = await Promise.all([
       resolvePhoneNumberSourceSnapshot(call.phone, call.phoneNumberTypeId),
       call.dealershipId
         ? prisma.dealership.findUnique({
           where: { id: call.dealershipId },
-          select: { name: true, city: true, address: true },
+          select: { name: true, city: true, address: true, workingHoursFrom: true, workingHoursTo: true, timezoneOffsetMinutes: true },
         })
         : Promise.resolve(null),
     ]);
@@ -1541,21 +1583,26 @@ async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ inc
       city: targetDealership?.city ?? null,
       address: targetDealership?.address ?? null,
     });
-    const result = await startVoiceCall(call.phone, {
-      scenario: 'realtime_pure',
-      instructions: prompt,
-      elevenLabsVoiceId,
+    const subject = call.importedItemId
+      ? await prisma.importedItem.findUnique({ where: { id: call.importedItemId }, select: { title: true, description: true } }) : null;
+    prepared = await prepareCallPlanTelephony(call.phone, {
+      planId: call.planId, planName: call.plan.name, prompt, elevenLabsVoiceId,
       customerVoiceId: customerVoice?.id ?? null,
+      companyName: targetDealership?.name ?? call.dealershipName,
+      targetLocation: { name: targetDealership?.name ?? call.dealershipName,
+        city: targetDealership?.city ?? null, address: targetDealership?.address ?? null },
+      visitSchedule: targetDealership ? dealershipVisitSchedule(targetDealership) : null,
+      // Scheduled calls keep their saved prompt even if the imported listing
+      // was edited later. Never inject a different vehicle into entity guards.
+      subjectTitle: subject?.title && prompt.includes(subject.title) ? subject.title : null,
+      subjectDescription: subject?.title && prompt.includes(subject.title) ? subject.description : null,
     });
-    if ('error' in result) throw new Error(result.error);
-    addCall(result.callId, call.phone);
-    if (result.callSessionHistoryId) setVoxSessionId(result.callId, result.callSessionHistoryId);
-    const startedAt = new Date(result.startedAt);
+    const startedAt = new Date(prepared.startedAt);
     await prisma.$transaction([
       prisma.callPlanCall.update({
         where: { id: call.id },
         data: {
-          callId: result.callId,
+          callId: prepared.callId,
           status: 'running',
           startedAt,
           failureReason: null,
@@ -1564,9 +1611,9 @@ async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ inc
       }),
       prisma.voiceCallSession.create({
         data: {
-          callId: result.callId,
+          callId: prepared.callId,
           to: call.phone,
-          scenario: result.scenario ?? 'realtime_pure',
+          scenario: prepared.scenario,
           source: 'scheduled',
           dealershipId: call.dealershipId,
           managerId: call.employeeId,
@@ -1578,18 +1625,18 @@ async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ inc
             scriptId: call.scriptId,
             profileId: call.profileId ?? null,
             customerVoiceId: customerVoice?.id ?? null,
-            elevenLabsVoiceId,
+            elevenLabsVoiceId: prepared.telephony.voiceId,
+            telephony: prepared.telephony,
             importedItemId: call.importedItemId ?? null,
             scheduledAt: call.scheduledAt?.toISOString() ?? null,
           }),
           startedAt,
         },
       }),
-      prisma.callPlan.update({
-        where: { id: call.planId },
-        data: { lastInitiatedAt: startedAt, lastBatchId: result.callId },
-      }),
     ]);
+    const result = await prepared.start();
+    await prisma.callPlan.update({ where: { id: call.planId }, data: { lastInitiatedAt: startedAt, lastBatchId: result.callId } })
+      .catch((error) => console.warn('[call-plan-scheduler] call started, plan metadata update failed', { callId: result.callId, error: String(error) }));
     console.log('[call-plan-scheduler] scheduled call started', {
       callPlanCallId: call.id,
       planId: call.planId,
@@ -1599,6 +1646,19 @@ async function launchScheduledPlanCall(call: Prisma.CallPlanCallGetPayload<{ inc
       elevenLabsVoiceConfigured: Boolean(elevenLabsVoiceId),
     });
   } catch (error) {
+    if (error instanceof PipecatLaunchUncertainError && prepared) {
+      console.warn('[call-plan-scheduler] Pipecat launch pending recovery', { callId: prepared.callId });
+      return;
+    }
+    if (error instanceof PipecatCapacityError && !prepared) {
+      await prisma.callPlanCall.updateMany({ where: { id: call.id, status: 'running' },
+        data: { status: 'scheduled', failureReason: null } });
+      return false;
+    }
+    if (prepared) {
+      await prepared.dispose().catch(() => undefined);
+      await markCallPlanLaunchFailed(prepared.callId, error);
+    }
     console.error('[call-plan-scheduler] scheduled call failed', {
       callPlanCallId: call.id,
       planId: call.planId,
@@ -1622,7 +1682,7 @@ async function validateScheduledPlanCall(
 ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
   const currentPlan = await prisma.callPlan.findUnique({ where: { id: call.planId } });
   if (!currentPlan) return { allowed: false, reason: 'План прозвона удалён.' };
-  if (currentPlan.frequency !== 'daily' && currentPlan.frequency !== 'weekly') {
+  if (!call.callId.startsWith('manual-pipecat-') && currentPlan.frequency !== 'daily' && currentPlan.frequency !== 'weekly') {
     return { allowed: false, reason: 'Автоматический запуск плана отключён.' };
   }
   if (!call.phoneNumberId) return { allowed: false, reason: 'У задания отсутствует привязка к актуальному номеру.' };
@@ -1657,18 +1717,24 @@ async function runCallPlanScheduleChecker(): Promise<void> {
       },
     });
     for (const plan of plans) {
-      const created = await ensureCallPlanScheduleForDate(plan, today);
-      if (created > 0) {
-        console.log('[call-plan-scheduler] schedule created', {
-          planId: plan.id,
-          planName: plan.name,
-          date: dateKey(today),
-          created,
-        });
+      try {
+        const created = await ensureCallPlanScheduleForDate(plan, today);
+        if (created > 0) {
+          console.log('[call-plan-scheduler] schedule created', {
+            planId: plan.id,
+            planName: plan.name,
+            date: dateKey(today),
+            created,
+          });
+        }
+      } catch (error) {
+        // A plan with an empty configured selection must not prevent other
+        // companies' plans from getting their schedules prepared.
+        reportError(error, { task: '[call-plan-scheduler] schedule preparation failed', entityId: plan.id });
       }
     }
   } catch (error) {
-    console.error('[call-plan-scheduler] schedule check failed:', error instanceof Error ? error.message : error);
+    reportError(error, { task: '[call-plan-scheduler] schedule check failed' });
   } finally {
     callPlanScheduleCheckerRunning = false;
   }
@@ -1696,10 +1762,10 @@ async function runCallPlanDueRunner(): Promise<void> {
       });
     }
     for (const call of due) {
-      await launchScheduledPlanCall(call);
+      if (await launchScheduledPlanCall(call) === false) break;
     }
   } catch (error) {
-    console.error('[call-plan-scheduler] due runner failed:', error instanceof Error ? error.message : error);
+    reportError(error, { task: '[call-plan-scheduler] due runner failed' });
   } finally {
     callPlanDueRunnerRunning = false;
   }
@@ -1710,8 +1776,12 @@ async function launchManualPlanTarget(
   target: Awaited<ReturnType<typeof buildCallPlanTargets>>[number],
   context: Awaited<ReturnType<typeof buildScheduledCallContext>>,
 ): Promise<string> {
+  if (resolveCallPlanTelephonyProvider() === 'pipecat') {
+    const call = await createScheduledPlanCall(plan, target, context, dateKey(new Date()), 0, 0, true);
+    return call.callId;
+  }
   const profile = pickRandom(context.profiles);
-  const customerVoice = await resolveCustomerVoiceForProfile(profile);
+  const customerVoice = await resolvePlanCustomerVoiceForProfile(profile);
   const elevenLabsVoiceId = customerVoice?.elevenLabsCode?.trim() || null;
   const prompt = buildRealtimeCallPrompt({
     script: context.script,
@@ -1725,72 +1795,82 @@ async function launchManualPlanTarget(
       address: target.dealershipAddress,
     },
   });
-  const result = await startVoiceCall(target.phoneNumber.phone, {
-    scenario: 'realtime_pure',
-    instructions: prompt,
-    elevenLabsVoiceId,
+  const prepared = await prepareCallPlanTelephony(target.phoneNumber.phone, {
+    planId: plan.id, planName: plan.name, prompt, elevenLabsVoiceId,
+    companyName: target.dealershipName,
+    targetLocation: { name: target.dealershipName, city: target.dealershipCity, address: target.dealershipAddress },
+    visitSchedule: target.visitSchedule,
     customerVoiceId: customerVoice?.id ?? profile?.voiceId ?? null,
+    subjectTitle: context.importedItem?.title ?? null,
+    subjectDescription: context.importedItem?.description ?? null,
+    customerNeed: context.script.context?.trim() || null,
   });
-  if ('error' in result) throw new Error(result.error);
-  const startedAt = new Date(result.startedAt);
-  const toNormalized = '+' + String(target.phoneNumber.phone).replace(/\D/g, '');
-  const criteria = safeJsonParse(context.script.successCriteriaJson, []);
-  await prisma.$transaction([
-    prisma.voiceCallSession.create({
-      data: {
-        callId: result.callId,
-        to: toNormalized,
-        scenario: result.scenario ?? 'realtime_pure',
-        source: 'scheduled',
-        dealershipId: target.dealershipId,
-        managerId: target.employee?.id ?? null,
-        attributionType: target.targetKind === 'dealership' ? 'dealership' : 'manager',
-        planId: plan.id,
-        phoneNumberId: target.phoneNumber.id,
-        phoneNumberTypeId: target.phoneNumber.typeId,
-        phoneNumberTypeName: target.phoneNumber.type.name,
-        phoneNumberOwnership: target.phoneNumber.type.ownership,
-        caseContextJson: JSON.stringify({
+  try {
+    const startedAt = new Date(prepared.startedAt);
+    const toNormalized = '+' + String(target.phoneNumber.phone).replace(/\D/g, '');
+    const criteria = safeJsonParse(context.script.successCriteriaJson, []);
+    await prisma.$transaction([
+      prisma.voiceCallSession.create({
+        data: {
+          callId: prepared.callId,
+          to: toNormalized,
+          scenario: prepared.scenario,
+          source: 'scheduled',
+          dealershipId: target.dealershipId,
+          managerId: target.employee?.id ?? null,
+          attributionType: target.targetKind === 'dealership' ? 'dealership' : 'manager',
           planId: plan.id,
+          phoneNumberId: target.phoneNumber.id,
+          phoneNumberTypeId: target.phoneNumber.typeId,
+          phoneNumberTypeName: target.phoneNumber.type.name,
+          phoneNumberOwnership: target.phoneNumber.type.ownership,
+          caseContextJson: JSON.stringify({
+            planId: plan.id,
+            scriptId: context.script.id,
+            profileId: profile?.id ?? null,
+            customerVoiceId: customerVoice?.id ?? profile?.voiceId ?? null,
+            elevenLabsVoiceId: prepared.telephony.voiceId,
+            telephony: prepared.telephony,
+            importedItemId: context.importedItem?.id ?? null,
+          }),
+          startedAt,
+        },
+      }),
+      prisma.callPlanCall.create({
+        data: {
+          planId: plan.id,
+          callId: prepared.callId,
+          employeeId: target.employee?.id ?? null,
+          employeeName: target.employee?.fullName ?? null,
+          dealershipId: target.dealershipId,
+          dealershipName: target.dealershipName,
+          phone: toNormalized,
+          phoneNumberTypeId: target.phoneNumber.typeId,
+          phoneNumberId: target.phoneNumber.id,
+          targetKind: target.targetKind,
           scriptId: context.script.id,
           profileId: profile?.id ?? null,
-          customerVoiceId: customerVoice?.id ?? profile?.voiceId ?? null,
-          elevenLabsVoiceId,
           importedItemId: context.importedItem?.id ?? null,
-        }),
-        startedAt,
-      },
-    }),
-    prisma.callPlanCall.create({
-      data: {
-        planId: plan.id,
-        callId: result.callId,
-        employeeId: target.employee?.id ?? null,
-        employeeName: target.employee?.fullName ?? null,
-        dealershipId: target.dealershipId,
-        dealershipName: target.dealershipName,
-        phone: toNormalized,
-        phoneNumberTypeId: target.phoneNumber.typeId,
-        phoneNumberId: target.phoneNumber.id,
-        targetKind: target.targetKind,
-        scriptId: context.script.id,
-        profileId: profile?.id ?? null,
-        importedItemId: context.importedItem?.id ?? null,
-        promptText: prompt,
-        criteriaJson: JSON.stringify(criteria),
-        status: 'running',
-        scheduledAt: startedAt,
-        startedAt,
-      },
-    }),
-  ]);
-  addCall(result.callId, target.phoneNumber.phone);
-  if (result.callSessionHistoryId) setVoxSessionId(result.callId, result.callSessionHistoryId);
-  return result.callId;
+          promptText: prompt,
+          criteriaJson: JSON.stringify(criteria),
+          status: 'running',
+          scheduledAt: startedAt,
+          startedAt,
+        },
+      }),
+    ]);
+    const result = await prepared.start();
+    return result.callId;
+  } catch (error) {
+    await prepared.dispose().catch(() => undefined);
+    await markCallPlanLaunchFailed(prepared.callId, error);
+    throw error;
+  }
 }
 
 export function startCallPlanScheduler(): void {
   if (callPlanDueRunnerTimer || callPlanScheduleCheckerTimer) return;
+  const dueInterval = resolveCallPlanTelephonyProvider() === 'pipecat' ? 5_000 : CALL_PLAN_DUE_RUNNER_INTERVAL_MS;
   void runCallPlanScheduleChecker();
   void runCallPlanDueRunner();
   callPlanScheduleCheckerTimer = setInterval(() => {
@@ -1798,10 +1878,10 @@ export function startCallPlanScheduler(): void {
   }, CALL_PLAN_SCHEDULE_CHECK_INTERVAL_MS);
   callPlanDueRunnerTimer = setInterval(() => {
     void runCallPlanDueRunner();
-  }, CALL_PLAN_DUE_RUNNER_INTERVAL_MS);
+  }, dueInterval);
   console.log('[call-plan-scheduler] started', {
     scheduleCheckIntervalMs: CALL_PLAN_SCHEDULE_CHECK_INTERVAL_MS,
-    dueRunnerIntervalMs: CALL_PLAN_DUE_RUNNER_INTERVAL_MS,
+    dueRunnerIntervalMs: dueInterval,
   });
 }
 
@@ -1815,6 +1895,7 @@ export async function handleInitiateCallPlan(req: Request, res: Response): Promi
     await assertCanAccessPlan(req, id);
     const plan = await prisma.callPlan.findUnique({ where: { id } });
     if (!plan) throw new Error('План прозвона не найден.');
+    await assertCompanyModule(plan.holdingId, 'calls');
     const rawTargets = await buildCallPlanTargets(plan);
     const targets = [...new Map(rawTargets.map((target) => [String(target.phoneNumber.phone).replace(/\D/g, ''), target])).values()];
     if (targets.length === 0) throw new Error('Нет активных номеров выбранных типов для этой аудитории.');
@@ -1847,12 +1928,14 @@ export async function handleInitiateCallPlan(req: Request, res: Response): Promi
       callIds: successes,
       batchId: successes[0],
       totalJobs: successes.length,
+      queuedJobs: resolveCallPlanTelephonyProvider() === 'pipecat' ? successes.length : 0,
       failedJobs: failures.length,
       failures: failures.slice(0, 20),
     });
+    if (resolveCallPlanTelephonyProvider() === 'pipecat') void runCallPlanDueRunner();
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Не удалось инициировать прозвон.';
-    res.status(message.includes('не найден') ? 404 : message.includes('доступ') ? 403 : 400).json({ error: message });
+    res.status(error instanceof BillingAccessError ? 403 : message.includes('не найден') ? 404 : message.includes('доступ') ? 403 : 400).json({ error: message });
   } finally {
     if (initiationClaimed) manualPlanInitiations.delete(id);
   }
@@ -1874,7 +1957,7 @@ export async function handlePreviewCallPlanPrompt(req: Request, res: Response): 
       : [];
     const profile = pickRandom(profiles);
     const importedItem = await pickImportedSampleForScript(script);
-    const customerVoice = await resolveCustomerVoiceForProfile(profile);
+    const customerVoice = await resolvePlanCustomerVoiceForProfile(profile);
     const previewTarget = (await buildCallPlanTargets(plan))[0] ?? null;
     const prompt = buildRealtimeCallPrompt({
       script,
@@ -1905,43 +1988,112 @@ export async function handlePreviewCallPlanPrompt(req: Request, res: Response): 
   }
 }
 
+type VisitSchedule = { workingHoursFrom: string; workingHoursTo: string; timezoneOffsetMinutes: number };
+
+function dealershipVisitSchedule(dealership: VisitSchedule): VisitSchedule {
+  return { workingHoursFrom: dealership.workingHoursFrom, workingHoursTo: dealership.workingHoursTo,
+    timezoneOffsetMinutes: dealership.timezoneOffsetMinutes };
+}
+
+export type RealtimeTestPlanConfiguration = {
+  planId: string;
+  planName: string;
+  prompt: string;
+  elevenLabsVoiceId: string | null;
+  customerVoiceId: string | null;
+  subjectTitle: string | null;
+  subjectDescription: string | null;
+  customerNeed?: string | null;
+  companyName?: string | null;
+  targetLocation?: { name: string | null; city: string | null; address: string | null } | null;
+  visitSchedule?: VisitSchedule | null;
+};
+
+/**
+ * Resolves one random client profile/sample exactly like a normal plan call, but
+ * does not create a scheduled call or analytics record. Used only by the
+ * isolated Yandex Realtime hypothesis screen.
+ */
+export async function resolveRealtimeTestPlanConfiguration(
+  req: Request,
+  planId: string,
+): Promise<RealtimeTestPlanConfiguration> {
+  await assertCanAccessPlan(req, planId);
+  const plan = await prisma.callPlan.findUnique({ where: { id: planId } });
+  if (!plan) throw new Error('План прозвона не найден.');
+  const context = await buildScheduledCallContext(plan);
+  const profile = pickRandom(context.profiles);
+  const customerVoice = await resolveCustomerVoiceForProfile(profile, true);
+  const previewTarget = (await buildCallPlanTargets(plan))[0] ?? null;
+  const prompt = buildRealtimeCallPrompt({
+    script: context.script,
+    profile,
+    importedItem: context.importedItem,
+    customerVoiceName: customerVoice?.name ?? null,
+    holding: context.holding,
+    target: previewTarget ? {
+      name: previewTarget.dealershipName,
+      city: previewTarget.dealershipCity,
+      address: previewTarget.dealershipAddress,
+    } : null,
+  });
+  return {
+    planId: plan.id,
+    planName: plan.name,
+    prompt,
+    elevenLabsVoiceId: customerVoice?.elevenLabsCode?.trim() || null,
+    companyName: previewTarget?.dealershipName ?? null,
+    targetLocation: previewTarget ? { name: previewTarget.dealershipName,
+      city: previewTarget.dealershipCity, address: previewTarget.dealershipAddress } : null,
+    visitSchedule: previewTarget?.visitSchedule ?? null,
+    customerVoiceId: customerVoice?.id ?? profile?.voiceId ?? null,
+    subjectTitle: context.importedItem?.title?.trim() || null,
+    subjectDescription: context.importedItem?.description?.trim() || null,
+    customerNeed: context.script.context?.trim() || null,
+  };
+}
+
+export async function loadCallPlanHistory(req: Request, id: string) {
+  await assertCanAccessPlan(req, id);
+  const items = await prisma.callPlanCall.findMany({
+    where: { planId: id },
+    orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+    take: 100,
+  });
+  const voiceSessions = await prisma.voiceCallSession.findMany({
+    where: { callId: { in: items.map((item) => item.callId) } },
+    select: {
+      id: true,
+      callId: true,
+      outcome: true,
+      failureReason: true,
+      answerTimeSec: true,
+      talkDurationSec: true,
+      durationSec: true,
+      ivrDetected: true,
+      ivrPathJson: true,
+    },
+  });
+  const auditIds = new Map(voiceSessions.map((session) => [session.callId, `call-${session.id}`]));
+  const timings = new Map(voiceSessions.map((session) => [
+    session.callId,
+    {
+      outcome: session.outcome,
+      failureReason: session.failureReason,
+      answerTimeSec: session.answerTimeSec,
+      talkDurationSec: session.talkDurationSec,
+      durationSec: session.durationSec,
+      ivrDetected: session.ivrDetected,
+      ivrPathJson: session.ivrPathJson,
+    },
+  ]));
+  return items.map((item) => normalizePlanCall(item, auditIds.get(item.callId) ?? null, timings.get(item.callId) ?? null));
+}
+
 export async function handleListCallPlanCalls(req: Request, res: Response): Promise<void> {
   try {
     const id = String(req.params.id || '').trim();
-    await assertCanAccessPlan(req, id);
-    const items = await prisma.callPlanCall.findMany({
-      where: { planId: id },
-      orderBy: { startedAt: 'desc' },
-      take: 100,
-    });
-    const voiceSessions = await prisma.voiceCallSession.findMany({
-      where: { callId: { in: items.map((item) => item.callId) } },
-      select: {
-        id: true,
-        callId: true,
-        outcome: true,
-        failureReason: true,
-        answerTimeSec: true,
-        talkDurationSec: true,
-        durationSec: true,
-        ivrDetected: true,
-        ivrPathJson: true,
-      },
-    });
-    const auditIds = new Map(voiceSessions.map((session) => [session.callId, `call-${session.id}`]));
-    const timings = new Map(voiceSessions.map((session) => [
-      session.callId,
-      {
-        outcome: session.outcome,
-        failureReason: session.failureReason,
-        answerTimeSec: session.answerTimeSec,
-        talkDurationSec: session.talkDurationSec,
-        durationSec: session.durationSec,
-        ivrDetected: session.ivrDetected,
-        ivrPathJson: session.ivrPathJson,
-      },
-    ]));
-    res.json({ items: items.map((item) => normalizePlanCall(item, auditIds.get(item.callId) ?? null, timings.get(item.callId) ?? null)) });
+    res.json({ items: await loadCallPlanHistory(req, id) });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Не удалось загрузить историю прозвона.';
     res.status(message.includes('не найден') ? 404 : message.includes('доступ') ? 403 : 400).json({ error: message });

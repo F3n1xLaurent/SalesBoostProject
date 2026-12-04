@@ -1,3 +1,12 @@
+import { listUnassignedCalls, assignUnassignedCall, withUnassignedCallsReadScope } from './voice/unassignedCalls';
+import { regenerateVoiceReport } from './audits/regenerateVoiceReport';
+import { filterDemoCalls, parseDemoCallNumericId } from './analytics/demoCallSearch';
+import { createEmployeeImportHandlers } from './auth/employeeImport';
+import { recordCallEvent } from './analytics/callEvents';
+import { recordTrainingEvent } from './analytics/trainingEvents';
+import { reportError } from './monitoring/reportError';
+import { billingRouter } from './billing/http';
+import { assertCompanyModule, assertDealershipModule, BillingAccessError } from './billing/access';
 import express from 'express';
 import https from 'https';
 import http from 'http';
@@ -7,11 +16,16 @@ import type { Telegraf } from 'telegraf';
 import type { Prisma } from '@prisma/client';
 import { WebSocketServer } from 'ws';
 import { prisma } from './db';
+import { startCallAnalysisRecovery } from './voice/callAnalysisJobs';
 import { handleGetDiagnosticCase } from './diagnostics/http';
+import { handleDiagnosticReportReplacement } from './diagnostics/reportReplacementHttp';
+import { createHttpPerformanceMiddleware } from './diagnostics/httpPerformance';
 import { config } from './config';
 import { compatibleChatTemperature, openai } from './lib/openaiClient';
 import { buildScriptCriteriaEvaluationPrompt } from './llm/scriptCriteriaPrompt';
 import { withCostContext } from './economics/costContext';
+import { assertAuditAnalyticsCurrent, auditAnalyticsProgress, scheduleAuditReportBackfill, updateAuditAnalyticsStage, withAuditAnalyticsProgress } from './logic/auditAnalyticsProgress';
+import { createRetryAuditReportHandler } from './audits/retryAuditReport';
 import { getEconomicsAnalytics } from './economics/analytics';
 import { getCompanyEconomicsForecast } from './economics/companyForecast';
 import { startExchangeRateScheduler } from './economics/exchangeRates';
@@ -28,10 +42,38 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleVoiceDialog } from './voice/voiceDialog';
 import { handleVoiceStreamMessage } from './voice/voiceStream';
+import {
+  handleGetYandexRealtimeTest,
+  handleStartYandexRealtimeTest,
+  handleYandexRealtimeTestSocket,
+  handleYandexRealtimeTestWebhook,
+} from './voice/yandexRealtimeTest';
+import {
+  handleCometRealtimeTestSocket,
+  handleCometRealtimeTestWebhook,
+  handleGetCometRealtimeTest,
+  handleStartCometRealtimeTest,
+} from './voice/cometRealtimeTest';
+import { handleStartRealtimeRegression, handleGetRealtimeRegression, handleCancelRealtimeRegression, handleRegressionAudio, handleListRealtimeRegressions, handleCompareRealtimeRegressions,
+  handleStartCallPlanAutoTest, handleAutoTestingCatalog, handleAutoTestingLiveTicket, loadOwnedRegressionRun } from './voice/realtimeRegression';
+import { createAutoTestingUpgradeHandler } from './testing/autoTestingLive';
+import { createCallPlanHistoryUpgradeHandler, handleCallPlanHistoryTicket } from './voice/callPlanHistoryLive';
+import { requireTestingSuperadmin } from './testing/access';
+import { createPipecatHypothesisRouter } from './testing/pipecatHypothesis';
+import { createPipecatPublicRouter, handlePipecatPublicUpgrade } from './testing/pipecatPublicGateway';
+import { createTrainerAutoTesting, type TrainerTestSource, type TrainerTestTurn } from './testing/trainerAutoTesting';
+import { createReportAutoTesting } from './testing/reportAutoTesting';
+import { synthesizeTrainerFixture } from './testing/trainerTestFixtures';
+import { handleProductionRealtimeWebhook } from './voice/productionRealtimeWebhook';
 import { addCall, getCallHistory, getTestNumbers, setVoxSessionId } from './voice/callHistory';
 import { resolveVoiceCallUrls, startVoiceCall } from './voice/startVoiceCall';
-import { finalizeVoiceCallSession, recordVoiceCallConnected } from './voice/voiceCallSession';
+import { finalizeVoiceCallSession, recordVoiceCallConnected, isVoiceCallFinalizing } from './voice/voiceCallSession';
+import { startProductionPipecatRecovery } from './voice/productionPipecat';
+import { resolveCallPlanTelephonyProvider } from './voice/callPlanTelephony';
+import { createDeleteAuditHandler } from './audits/deleteAudit';
+import { createDemoCallStartHandler } from './voice/demoCallLaunch';
 import { normalizeVoxWebhookEvent } from './voice/voxCallOutcome';
+import { assessCallReportEligibility } from './voice/callReportEligibility';
 import { filterUnreliableManagerTurns } from './voice/transcriptReliability';
 import { classifyCallCompletion, type CompletionTranscriptTurn } from './voice/callCompletionClassifier';
 import { classifyLiveSpeaker, classifyLiveSpeakerLocally, type LiveSpeakerTranscriptTurn } from './voice/callLiveSpeakerClassifier';
@@ -44,16 +86,14 @@ import {
   handleUpdateDemoCallProfile,
   handleUpdateDemoCallScript,
   handleUpdateDemoCallVoice,
-  resolveDemoCallRuntime,
 } from './voice/demoCallConfiguration';
 import { normalizeCallPhone } from './voice/phoneNumberStats';
 import { extractIvrPath, parseStoredIvrPath } from './voice/ivrWebhook';
 import { getCallRecordingFilePath, resumePendingRecordingFetches } from './voice/voximplantRecordingService';
 import {
-  ensureFindingBetterExamples,
   generateUnifiedCallReport,
   generateUnifiedTrainerReport,
-  normalizeUnifiedCallReport,
+  normalizeStoredUnifiedCallReport,
 } from './voice/unifiedCallReport';
 import {
   DEFAULT_CALL_REPORT_PROBLEMS,
@@ -77,15 +117,23 @@ import { buildDealershipFromCar } from './llm/virtualClient';
 import { loadCar } from './data/carLoader';
 import { getVirtualClientReply, type Strictness } from './llm/virtualClient';
 import { evaluateSessionV2 } from './llm/evaluatorV2';
-import { resolveChecklistItemLabel } from './logic/evaluationHighlights';
-import { generateSpeechBuffer, generateSpeechElevenLabsVoice, generateSpeechOpenAI, generateSpeechOpenAIVoice } from './voice/tts';
+import { resolveChecklistItemLabel, resolvePlanCriterionLabel } from './logic/evaluationHighlights';
+import { buildTtsText, generateSpeechBuffer, generateSpeechElevenLabsVoice, generateSpeechOpenAI, generateSpeechOpenAIVoice } from './voice/tts';
 import { resolveTrainerVoiceSelection, type TrainerVoiceSelection } from './voice/trainerVoice';
+import { createTrainerTurnTimer, trainerTranscriptWithoutAudio, type TrainerTurnTimings } from './trainer/trainerTurnPerformance';
+import { TrainerSimulationStore, createBuiltinTrainerSimulationRow } from './trainer/trainerSimulationStore';
+import { isTrainerBuiltinSource, trainerBuiltinSources } from './testing/trainerBuiltinFixtures';
+import { combineTrainerVoiceMessages, transcribeTrainerVoice } from './trainer/trainerVoicePipeline';
+import { TrainerVoiceTurns, type TrainerTurnControl } from './trainer/trainerVoiceTurns';
+import { trainerRecordingService, trainerRecordingPath } from './trainer/trainerRecording';
+import { createTrainerRecordingHandler } from './trainer/trainerRecordingHttp';
 import { buildCustomerScenarioPromptCore } from './voice/customerScenarioPrompt';
 import {
   closeElevenLabsAgentConversation,
   hasElevenLabsAgentConversation,
   isElevenLabsAgentEnabled,
   runElevenLabsAgentTurn,
+  warmUpElevenLabsAgentConversation,
 } from './voice/elevenLabsAgent';
 import {
   handleCreateCallCustomerProfile,
@@ -127,6 +175,9 @@ import {
   ensureTrainerVisitSchedulingAnswer,
   importedItemMatchesTrainerTags,
   isNonProgressingTrainerReply,
+  isTrainerWaitingReply,
+  ensureTrainerProgressingReply,
+  ensureTrainerFarewell,
   trainerReplyMissesVisitSchedulingAnswer,
 } from './trainer/trainerScenario';
 import { getDealershipDirectory } from './super-admin/dealershipDirectory';
@@ -233,6 +284,7 @@ import {
   type TopicCode,
 } from './logic/topicStateMachine';
 import { getInternalActivityAnalytics } from './analytics/internalActivityAnalytics';
+import { parseActivityScope, ActivityInputError } from './analytics/activity/scope';
 import {
   parseClientProductEvent,
   recordProductEvent,
@@ -552,6 +604,7 @@ function extractChecklistFromSession(session: { checklistResultsJson: string | n
 }
 
 type PlanCriterionEvaluation = {
+  label: string;
   expectedAnswer: string;
   maxScore: number;
   score: number;
@@ -581,6 +634,7 @@ function extractPlanCriteriaEvaluation(evaluation: Record<string, unknown> | nul
     const score = Math.max(0, Math.min(maxScore, numberOrNull(item.score) ?? 0));
     return {
       expectedAnswer: String(item.expectedAnswer || item.title || item.name || item.question || '').trim(),
+      label: resolvePlanCriterionLabel(item),
       maxScore,
       score,
       evidence: String(item.evidence || item.comment || item.reason || '').trim(),
@@ -704,7 +758,7 @@ async function pickTrainerImportedSampleForScript(script: Prisma.CallScriptGetPa
   const dataCondition = safeJsonParseLocal<{ tags?: string[] }>(script.dataConditionJson, { tags: [] });
   const tags = Array.isArray(dataCondition.tags) ? dataCondition.tags.map(String).filter(Boolean) : [];
   const candidates = await prisma.importedItem.findMany({
-    where: { importSource: { holdingId: script.holdingId } },
+    where: { isActive: true, importSource: { holdingId: script.holdingId } },
     orderBy: { updatedAt: 'desc' },
     take: 500,
   });
@@ -1442,7 +1496,7 @@ function extractReportIssuesFromSession(
       if (item.status === 'NA') continue;
       const ratio = item.maxScore > 0 ? item.score / item.maxScore : 0;
       if (ratio < 0.8) {
-        const label = item.expectedAnswer || 'Провал по критерию скрипта';
+        const label = item.label || 'Провал по критерию скрипта';
         issues.push(label);
       }
     }
@@ -1707,6 +1761,7 @@ import { getTunnelUrl } from './tunnel';
 import { getCallSourceInfo } from './voice/dealershipCallSource';
 
 const app = express();
+app.use(createHttpPerformanceMiddleware());
 const notifyBitrix24AboutDemoCall = createDemoCallBitrix24Notifier(config.bitrix24WebhookUrl);
 
 /** Path for Telegram webhook (production). Call registerTelegramWebhook(bot) before startServer(). */
@@ -2005,6 +2060,7 @@ type TrainerTranscriptTurn = {
   createdAt?: string;
   audioBase64?: string | null;
   audioMimeType?: string | null;
+  timings?: TrainerTurnTimings;
 };
 
 function wavBase64FromPcm16Base64(audioBase64: string, sampleRate = 16000): string {
@@ -2086,6 +2142,8 @@ function trainerScenarioPrompt(caseContext: Record<string, unknown>, transcript:
     scenarioCore,
     '# Контекст текущей тренировки',
     'Тренировка уже является разговором с живым сотрудником: правила IVR, дозвона и ожидания здесь не применяются.',
+    'Если сотрудник задал несколько вопросов, сначала явно ответь на КАЖДЫЙ, не переходи к своему вопросу, пропустив один из них. Неизвестный факт не выдумывай: дай естественный ответ о неопределённости. Вопрос о том, смотрел ли ты автомобиль, требует отдельной реакции, а не только имени и бюджета.',
+    'Не застревай в «жду»: один раз можно принять просьбу подождать, но очередное обещание уточнить — не содержательный ответ. Сохрани факт неизвестным и переходи к следующей теме. Если достигнут лимит диалога, сначала ответь на последнее сообщение и естественно попрощайся, не завершай на «жду» или новом вопросе.',
     'Предыдущие реплики используй только как память разговора; не повторяй уже закрытые вопросы.',
     previous,
   ].join('\n\n');
@@ -2235,22 +2293,29 @@ async function ttsBase64(
   text: string,
   replyMode: 'text' | 'text+voice',
   voice: TrainerVoiceSelection,
+  onVoice?: TrainerSimulationStore['observeVoice'],
+  signal?: AbortSignal,
 ): Promise<{ audioBase64: string; audioMimeType: string } | null> {
+  signal?.throwIfAborted();
   if (replyMode !== 'text+voice' || !text.trim()) return null;
 
-  const encode = (buf: Buffer) => buf.length
-    ? { audioBase64: buf.toString('base64'), audioMimeType: trainerGeneratedAudioMimeType(buf) }
-    : null;
+  const encode = (buf: Buffer, provider = voice.provider, voiceId = voice.voiceId) => {
+    if (!buf.length) return null;
+    onVoice?.({ provider, voiceId, spokenText: buildTtsText(text) });
+    return { audioBase64: buf.toString('base64'), audioMimeType: trainerGeneratedAudioMimeType(buf) };
+  };
 
   if (voice.provider === 'elevenlabs' && voice.voiceId) {
     const maxRetries = 5;
     const maxAttempts = maxRetries + 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      signal?.throwIfAborted();
       try {
         const audio = encode(await generateSpeechElevenLabsVoice(text, voice.voiceId));
         if (audio) return audio;
         throw new Error('ElevenLabs TTS returned empty audio');
       } catch (error) {
+        signal?.throwIfAborted();
         console.error(`[trainer] ElevenLabs TTS error attempt=${attempt}/${maxAttempts}:`, error);
         if (attempt < maxAttempts) {
           await new Promise((resolve) => setTimeout(resolve, attempt * 700));
@@ -2263,20 +2328,23 @@ async function ttsBase64(
       const fallback = voice.openaiVoiceId
         ? await generateSpeechOpenAIVoice(text, voice.openaiVoiceId)
         : await generateSpeechOpenAI(text, voice.fallbackVoice);
-      return encode(fallback);
+      return encode(fallback, 'openai', voice.openaiVoiceId || (voice.fallbackVoice === 'female' ? 'nova' : 'onyx'));
     } catch (error) {
-      console.error('[trainer] OpenAI TTS fallback error:', error);
+      signal?.throwIfAborted();
+      reportError(error, { task: '[trainer] OpenAI TTS fallback error' });
       return null;
     }
   }
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    signal?.throwIfAborted();
     try {
       const buf = voice.provider === 'openai' && voice.voiceId
         ? await generateSpeechOpenAIVoice(text, voice.voiceId)
         : await generateSpeechBuffer(text, voice.fallbackVoice);
       return encode(buf);
     } catch (error) {
+      signal?.throwIfAborted();
       console.error(`[trainer] TTS error attempt=${attempt}:`, error);
       if (attempt < 3) {
         await new Promise((resolve) => setTimeout(resolve, attempt * 700));
@@ -2293,17 +2361,20 @@ async function ensureTrainerClientAudio(params: {
   voice: TrainerVoiceSelection;
   audioBase64?: string | null;
   audioMimeType?: string | null;
+  onVoice?: TrainerSimulationStore['observeVoice'];
+  signal?: AbortSignal;
 }): Promise<{ audioBase64: string | null; audioMimeType: string | null }> {
   // The text agent may occasionally include ElevenLabs audio even in chat
   // mode. Accept it only when this session is locked to ElevenLabs; otherwise
   // it would replace the selected OpenAI profile voice for a single turn.
   if (params.audioBase64 && params.voice.provider === 'elevenlabs') {
+    params.onVoice?.({ provider: 'elevenlabs', voiceId: params.voice.elevenLabsVoiceId, spokenText: params.text });
     return {
       audioBase64: params.audioBase64,
       audioMimeType: params.audioMimeType ?? null,
     };
   }
-  const audio = await ttsBase64(params.text, 'text+voice', params.voice);
+  const audio = await ttsBase64(params.text, 'text+voice', params.voice, params.onVoice, params.signal);
   if (!audio) {
     console.warn('[trainer] TTS unavailable, returning text-only client message');
     return { audioBase64: null, audioMimeType: null };
@@ -2383,7 +2454,7 @@ async function finalizeTrainerSessionEvaluation(params: {
   failureReason: string | null;
   multiplier: number;
 }): Promise<void> {
-  return withCostContext({
+  return withAuditAnalyticsProgress(`trainer:${params.sessionId}`, 'evaluation', () => withCostContext({
     entityType: 'trainer_session', entityId: params.sessionId, stage: 'evaluation',
   }, async () => {
   const audit = await buildTrainerAuditEvaluation({
@@ -2394,6 +2465,7 @@ async function finalizeTrainerSessionEvaluation(params: {
     failureReason: params.failureReason,
   });
   const title = await generateTrainerDialogTitle(params.transcript);
+  assertAuditAnalyticsCurrent();
   const finalPoints = params.forcedFail ? 0 : Math.round(audit.score * params.multiplier);
   const nextCaseContext = {
     ...params.caseContext,
@@ -2406,6 +2478,7 @@ async function finalizeTrainerSessionEvaluation(params: {
       baseScore: audit.score,
       finalPoints,
       evaluationJson: jsonStringify(audit.evaluation),
+      ...(audit.evaluation.unified_call_report ? { reportCheckpointJson: null } : {}),
       dimensionsJson: jsonStringify(audit.dimensions),
       checklistResultsJson: jsonStringify(audit.checklist),
       objectionsAnalysisJson: jsonStringify(audit.issues),
@@ -2424,7 +2497,7 @@ async function finalizeTrainerSessionEvaluation(params: {
     }
   }
   await finalizeTrainerSessionSideEffects(params.sessionId);
-  });
+  }));
 }
 
 export async function regenerateTrainerSessionReport(sessionId: string) {
@@ -2525,6 +2598,7 @@ async function buildTrainerAuditEvaluation(params: {
       totalScore: effectivenessScore,
       evaluation: finalEvaluation,
       scenarioName: String(scenario.name || 'Тренировка'),
+      scenarioContext: JSON.stringify(scenario),
     });
     finalEvaluation = {
       ...finalEvaluation,
@@ -2603,8 +2677,10 @@ async function initializeTrainerDialog(params: {
   sessionId: string;
   replyMode: 'text' | 'text+voice';
   ttsVoice: TtsVoice;
+  simulation?: TrainerSimulationStore;
 }) {
-  const session = await prisma.trainerSession.findUnique({ where: { id: params.sessionId } });
+  const timer = createTrainerTurnTimer();
+  const session = params.simulation ? await params.simulation.load() : await prisma.trainerSession.findUnique({ where: { id: params.sessionId } });
   if (!session) throw new Error('TRAINER_SESSION_NOT_FOUND');
 
   const existingTranscript = safeArray<TrainerTranscriptTurn>(session.transcriptJson);
@@ -2631,12 +2707,14 @@ async function initializeTrainerDialog(params: {
   }) => {
     let audioBase64 = input.audioBase64;
     let audioMimeType = input.audioMimeType ?? null;
-    const ensured = await ensureTrainerClientAudio({
+    const ensured = await timer.measure('ttsMs', () => ensureTrainerClientAudio({
       text: input.clientMessage,
       voice: trainerVoice,
       audioBase64,
       audioMimeType,
-    });
+      onVoice: params.simulation?.observeVoice,
+      signal: params.simulation?.signal,
+    }));
     audioBase64 = ensured.audioBase64;
     audioMimeType = ensured.audioMimeType;
     const transcript: TrainerTranscriptTurn[] = sanitizeTranscriptTurns([{
@@ -2645,20 +2723,22 @@ async function initializeTrainerDialog(params: {
       createdAt: new Date().toISOString(),
       audioBase64,
       audioMimeType,
+      timings: timer.snapshot(),
     }]);
     const quickTitle = fallbackTrainerDialogTitle(transcript);
     const caseContextWithTitle = quickTitle
       ? { ...input.caseContext, dialogTitle: quickTitle }
       : input.caseContext;
-    await prisma.trainerSession.update({
+    const firstTurnData = {
+      transcriptJson: jsonStringify(transcript), caseContextJson: jsonStringify(caseContextWithTitle), ...(input.extraSessionData || {}),
+    };
+    await timer.measure('persistenceMs', () => params.simulation ? params.simulation.update(firstTurnData) : prisma.trainerSession.update({
       where: { id: session.id },
-      data: {
-        transcriptJson: jsonStringify(transcript),
-        caseContextJson: jsonStringify(caseContextWithTitle),
-        ...(input.extraSessionData || {}),
-      },
-    });
-    if (quickTitle) {
+      data: firstTurnData,
+    }));
+    if (params.simulation) {
+      // Isolated tests must not create titles, sessions or analytics in the employee's history.
+    } else if (quickTitle) {
       try {
         await prisma.trainerSession.update({
           where: { id: session.id },
@@ -2688,34 +2768,36 @@ async function initializeTrainerDialog(params: {
       audioBase64,
       audioMimeType,
       transcript,
+      timings: timer.snapshot(),
     };
   };
 
   if (USE_ELEVENLABS_TEXT_AGENT_FOR_WEB_TRAINER && isElevenLabsAgentEnabled()) {
-    try {
-      const firstMessage = buildTrainerInitialClientMessage(caseContext);
-      const agentOut = await runElevenLabsAgentTurn({
-        sessionId: session.id,
-        prompt: trainerScenarioPrompt(caseContext, existingTranscript, params.ttsVoice),
-        firstMessage,
-        elevenLabsVoiceId,
+    const firstMessage = buildTrainerInitialClientMessage(caseContext);
+    // Do not put connection setup and the agent's echo of our fixed opening
+    // on the first voice's critical path. Later turns await this warmup.
+    void warmUpElevenLabsAgentConversation({
+      sessionId: session.id,
+      prompt: trainerScenarioPrompt(caseContext, existingTranscript, params.ttsVoice),
+      firstMessage,
+      elevenLabsVoiceId,
+    }).then(async (opening) => {
+      if (params.simulation) {
+        if (params.simulation.closed || params.simulation.signal.aborted) closeElevenLabsAgentConversation(session.id);
+        return;
+      }
+      if (!opening.conversationId) return;
+      // Keep accounting linkage without overwriting newer dialog/runtime data.
+      await prisma.trainerSession.updateMany({
+        where: { id: session.id, elevenLabsConversationId: null, status: 'in_progress' },
+        data: { elevenLabsConversationId: opening.conversationId },
+      }).catch((error) => {
+        console.warn('[trainer] failed to persist warmed conversation ID:', error instanceof Error ? error.message : error);
       });
-      const clientMessage = agentOut.clientMessage || firstMessage;
-      const runtime = getTrainerRuntime(caseContext);
-      const nextRuntime = {
-        ...runtime,
-        elevenLabsConversationId: agentOut.conversationId,
-      };
-      return await finalizeFirstTurn({
-        clientMessage,
-        audioBase64: agentOut.audioBase64,
-        audioMimeType: agentOut.audioMimeType,
-        caseContext: withTrainerRuntime(caseContext, nextRuntime),
-        extraSessionData: { elevenLabsConversationId: agentOut.conversationId },
-      });
-    } catch (error) {
-      console.error('[trainer] ElevenLabs agent init error:', error);
-    }
+    }).catch((error) => {
+      closeElevenLabsAgentConversation(session.id);
+      console.warn('[trainer] agent warmup failed; next turn will reconnect:', error instanceof Error ? error.message : error);
+    });
   }
 
   const runtime = getTrainerRuntime(caseContext);
@@ -2740,6 +2822,10 @@ type TrainerDialogInitialization = Awaited<ReturnType<typeof initializeTrainerDi
 
 const trainerDialogInitializationTasks = new Map<string, Promise<TrainerDialogInitialization>>();
 const trainerTurnTasks = new Set<string>();
+const trainerVoiceTurns = new TrainerVoiceTurns(trainerTurnTasks);
+// Leaving the page can mark a session completed before its last voice is
+// persisted. Do not publish a recording missing that in-flight final turn.
+trainerRecordingService.setActivityCheck((id) => trainerTurnTasks.has(id) || trainerDialogInitializationTasks.has(id));
 
 function ensureTrainerDialogInitialized(params: {
   sessionId: string;
@@ -2777,15 +2863,19 @@ async function runTrainerSessionTurn(params: {
   ttsVoice: TtsVoice;
   managerAudioBase64?: string | null;
   managerAudioMimeType?: string | null;
+  timer?: ReturnType<typeof createTrainerTurnTimer>;
+  simulation?: TrainerSimulationStore;
+  turnControl?: TrainerTurnControl;
 }) {
-  const session = await prisma.trainerSession.findUnique({ where: { id: params.sessionId } });
+  const timer = params.timer ?? createTrainerTurnTimer();
+  const session = params.simulation ? await params.simulation.load() : await prisma.trainerSession.findUnique({ where: { id: params.sessionId } });
   if (!session) throw new Error('TRAINER_SESSION_NOT_FOUND');
   if (session.status === 'completed' || session.status === 'failed' || session.status === 'cancelled') {
     throw new Error('TRAINER_SESSION_CLOSED');
   }
 
   return withCostContext({
-    entityType: 'trainer_session',
+    entityType: params.simulation ? 'trainer_autotest' : 'trainer_session',
     entityId: session.id,
     companyId: session.companyId,
     stage: 'dialog_turn',
@@ -2817,6 +2907,8 @@ async function runTrainerSessionTurn(params: {
   let result: WebTrainingResult | null = null;
   let nextElevenLabsConversationId = runtime.elevenLabsConversationId ?? null;
   let elevenLabsTextAgentDisabled = runtime.elevenLabsTextAgentDisabled === true;
+  let agentTurn: Awaited<ReturnType<typeof runElevenLabsAgentTurn>> | null = null;
+  const textStartedAt = performance.now();
 
   if (behavior.toxic || hardRude || behavior.disengaging) {
     clientMessage = behavior.disengaging
@@ -2842,12 +2934,14 @@ async function runTrainerSessionTurn(params: {
         });
         console.log(`[trainer] ElevenLabs agent turn done session=${session.id} hasAudio=${Boolean(agentOut.audioBase64)} conversation=${agentOut.conversationId || 'n/a'}`);
         if (isNonProgressingTrainerReply(agentOut.clientMessage)
+          || (isTrainerWaitingReply(agentOut.clientMessage) && isTrainerWaitingReply(transcriptBefore.filter((turn) => turn.role === 'client').at(-1)?.text))
           || trainerReplyMissesVisitSchedulingAnswer(params.managerText, agentOut.clientMessage)) {
           elevenLabsTextAgentDisabled = true;
           closeElevenLabsAgentConversation(session.id);
           throw new Error(`ElevenLabs returned an invalid trainer reply: ${agentOut.clientMessage || '(empty)'}`);
         }
         clientMessage = agentOut.clientMessage.trim();
+        agentTurn = agentOut;
         clientAudioBase64 = agentOut.audioBase64;
         clientAudioMimeType = agentOut.audioMimeType;
         nextHistory = [...history, { role: 'client', content: clientMessage }];
@@ -2859,7 +2953,9 @@ async function runTrainerSessionTurn(params: {
         };
         nextElevenLabsConversationId = agentOut.conversationId ?? nextElevenLabsConversationId;
       } catch (error) {
-        console.error('[trainer] ElevenLabs agent turn error:', error);
+        params.simulation?.signal.throwIfAborted();
+        params.turnControl?.assertCurrent();
+        reportError(error, { task: '[trainer] ElevenLabs agent turn error' });
         elevenLabsTextAgentDisabled = true;
         closeElevenLabsAgentConversation(session.id);
         nextElevenLabsConversationId = null;
@@ -2907,13 +3003,41 @@ async function runTrainerSessionTurn(params: {
     }
   }
 
+  params.turnControl?.assertCurrent();
+  const rawQuestions = (caseContext.scenario as { questions?: Array<{ text?: string; question?: string }> } | undefined)?.questions;
+  const scenarioQuestions = Array.isArray(rawQuestions) ? rawQuestions : [];
+  const progressing = ensureTrainerProgressingReply(clientMessage, transcriptBefore, scenarioQuestions, params.managerText);
+  if (progressing !== clientMessage) { clientMessage = progressing; clientAudioBase64 = null; agentTurn = null; endConversation = shouldForceConversationEnd(clientMessage); result = null; closeElevenLabsAgentConversation(session.id); }
+  const atLimit = history.filter((turn) => turn.role === 'manager').length >= maxClientTurns;
+  endConversation ||= atLimit || shouldForceConversationEnd(clientMessage);
+  const finalMessage = ensureTrainerFarewell(clientMessage, endConversation, atLimit);
+  if (finalMessage !== clientMessage) { clientMessage = finalMessage; clientAudioBase64 = null; }
+  nextHistory = [...history, { role: 'client', content: clientMessage }];
+  if (endConversation) result = buildWebTrainingResult(nextState, nextHistory, behaviorSignals, Boolean(result?.reasonCode), result?.reasonCode ?? null);
   const nowIso = new Date().toISOString();
-  const clientAudio = await ensureTrainerClientAudio({
+  const textMs = Math.round(performance.now() - textStartedAt);
+  params.simulation?.signal.throwIfAborted();
+  const observedVoices: TrainerSimulationStore['voices'] = [];
+  let clientAudio = await timer.measure('ttsMs', () => ensureTrainerClientAudio({
     text: clientMessage,
     voice: trainerVoice,
     audioBase64: clientAudioBase64,
     audioMimeType: clientAudioMimeType,
-  });
+    onVoice: params.simulation ? (event) => { observedVoices.push(event); } : undefined,
+    signal: params.simulation?.signal,
+  }));
+  // Text-only responses no longer wait for trailing tool events. Retain an
+  // end_call received during TTS, including when the socket has since closed.
+  if (!endConversation && agentTurn?.endedByAgent) {
+    endConversation = true;
+    const farewell = ensureTrainerFarewell(clientMessage, true);
+    if (farewell !== clientMessage) {
+      clientMessage = farewell; nextHistory = [...history, { role: 'client', content: clientMessage }]; observedVoices.length = 0;
+      params.turnControl?.assertCurrent();
+      clientAudio = await timer.measure('ttsMs', () => ensureTrainerClientAudio({ text: clientMessage, voice: trainerVoice, onVoice: params.simulation ? (event) => { observedVoices.push(event); } : undefined, signal: params.simulation?.signal }));
+    }
+    result = buildWebTrainingResult(nextState, nextHistory, behaviorSignals, false, null);
+  }
   clientAudioBase64 = clientAudio.audioBase64;
   clientAudioMimeType = clientAudio.audioMimeType;
   const transcript: TrainerTranscriptTurn[] = sanitizeTranscriptTurns([
@@ -2932,6 +3056,7 @@ async function runTrainerSessionTurn(params: {
       createdAt: nowIso,
       audioBase64: clientAudioBase64,
       audioMimeType: clientAudioMimeType,
+      timings: { ...timer.snapshot(), textMs },
     },
   ]);
   const nextRuntime = {
@@ -2954,14 +3079,16 @@ async function runTrainerSessionTurn(params: {
     updateData.completedAt = new Date();
     updateData.failureReason = result.reasonCode;
   }
-  const updated = await prisma.trainerSession.update({
+  params.turnControl?.commit();
+  const updated = await timer.measure('persistenceMs', () => params.simulation ? params.simulation.update(updateData) : prisma.trainerSession.update({
     where: { id: session.id },
     data: updateData,
     include: { scenario: { select: { id: true, name: true } } },
-  });
+  }));
+  observedVoices.forEach((event) => params.simulation?.observeVoice(event));
   if (endConversation && result) {
     closeElevenLabsAgentConversation(updated.id);
-    scheduleTrainerSessionFinalization(updated.id);
+    if (!params.simulation) scheduleTrainerSessionFinalization(updated.id);
   }
 
   return {
@@ -2973,9 +3100,36 @@ async function runTrainerSessionTurn(params: {
     managerTranscript: params.managerText,
     result,
     session: trainerSessionSummary(updated),
-    transcript,
+    transcript: trainerTranscriptWithoutAudio(transcript),
+    timings: { ...timer.snapshot(), textMs },
   };
   });
+}
+
+/** Shared by the real voice endpoint and the isolated trainer test adapter. */
+async function processTrainerVoiceMessage(params: {
+  sessionId: string; audioBase64: string; mimeType: string; durationSec: number | null;
+  replyMode: 'text' | 'text+voice'; ttsVoice: TtsVoice; simulation?: TrainerSimulationStore;
+}) {
+  return trainerVoiceTurns.submit(params.sessionId, params, async (input) => {
+    input.simulation?.signal.throwIfAborted();
+    const timer = createTrainerTurnTimer();
+    if (!input.simulation) await timer.measure('initializationMs', () => ensureTrainerDialogInitialized({ sessionId: input.sessionId, replyMode: input.replyMode, ttsVoice: input.ttsVoice }));
+    const text = await timer.measure('sttMs', () => withCostContext({ entityType: input.simulation ? 'trainer_autotest' : 'trainer_session', entityId: input.sessionId, stage: 'manager_stt' },
+      () => withTimeout(transcribeTrainerVoice(input.audioBase64, input.mimeType), 30000, 'Trainer STT')));
+    input.simulation?.signal.throwIfAborted();
+    if (!text.trim()) throw Object.assign(new Error('Не удалось распознать речь. Запишите сообщение ещё раз.'), { status: 400 });
+    return { ...input, text, timer };
+  }, async (messages, turnControl) => {
+    const latest = messages.at(-1)!;
+    if (messages.reduce((sum, input) => sum + Buffer.byteLength(input.audioBase64, 'base64'), 0) > 20 * 1024 * 1024) throw Object.assign(new Error('Голосовые уточнения превышают лимит 20 МБ.'), { status: 413 });
+    const audio = await combineTrainerVoiceMessages(messages);
+    turnControl.assertCurrent();
+    const result = await runTrainerSessionTurn({ sessionId: latest.sessionId, managerText: messages.map((input) => input.text).join('\n'), durationSec: messages.some((input) => input.durationSec != null) ? messages.reduce((sum, input) => sum + (input.durationSec ?? 0), 0) : null,
+      replyMode: latest.replyMode, ttsVoice: latest.ttsVoice, managerAudioBase64: audio.audioBase64, managerAudioMimeType: audio.mimeType,
+      timer: messages[0].timer, simulation: latest.simulation, turnControl });
+    return { ...result, managerMessageCount: messages.length, timings: { ...result.timings, sttMs: Math.max(...messages.map((input) => input.timer.snapshot().sttMs ?? 0)) } };
+  }, () => closeElevenLabsAgentConversation(params.sessionId));
 }
 
 async function updateTrainerStreakOnCompletion(employeeId: string, sessionStartedAt: Date): Promise<void> {
@@ -3059,6 +3213,9 @@ async function finalizeTrainerSessionSideEffects(sessionId: string): Promise<voi
         where: { id: plan.id },
         data: { sessionsJson: jsonStringify(nextItems) },
       });
+      if (nextItems.length > 0 && nextItems.every(item => item.status === 'completed')) {
+        void recordProductEvent({ eventName: 'trainer_daily_plan_completed', accountId: session.employee.accountId, role: 'employee', companyId: session.companyId, branchId: session.branchId, employeeId: session.employeeId, targetType: 'employee', targetId: session.employeeId, deduplicationKey: `trainer_daily_plan_completed:${plan.id}`, properties: { plan_date: plan.planDate, items_count: nextItems.length }, occurredAt: session.completedAt ?? new Date() }).catch(error => reportError(error, { task: 'analytics-daily-plan' }));
+      }
     }
   }
 
@@ -3066,22 +3223,8 @@ async function finalizeTrainerSessionSideEffects(sessionId: string): Promise<voi
     await updateTrainerStreakOnCompletion(session.employeeId, session.startedAt);
   }
 
-  if (session.status === 'completed') {
-    void recordProductEvent({
-      eventName: 'training_completed',
-      accountId: session.employee.accountId,
-      role: 'manager',
-      holdingId: session.companyId ?? session.employee.dealership.holdingId,
-      dealershipId: session.branchId ?? session.employee.dealershipId,
-      managerId: session.employeeId,
-      targetType: 'trainer_session',
-      targetId: session.id,
-      properties: { status: session.status, session_type: session.sessionType },
-      deduplicationKey: `training_completed:${session.id}`,
-      occurredAt: session.completedAt ?? new Date(),
-    }).catch((error) => {
-      console.warn('[analytics] failed to record training completion:', error instanceof Error ? error.message : error);
-    });
+  if (session.status === 'completed' || session.status === 'failed') {
+    recordTrainingEvent(session.id, session.failureReason?.startsWith('SYSTEM_ERROR:') ? 'training_processing_failed' : 'training_completed');
   }
 
   if (session.elevenLabsConversationId) scheduleElevenLabsCostSync(session.id);
@@ -3108,6 +3251,10 @@ function scheduleTrainerSessionFinalization(sessionId: string): void {
 
     const session = await prisma.trainerSession.findUnique({ where: { id: sessionId } });
     if (!session || !['completed', 'failed'].includes(session.status)) return;
+    // Independent background task: audio conversion never blocks or fails evaluation.
+    void trainerRecordingService.forReport(session.id, session.status).catch((error) => {
+      console.warn('[trainer-recording] scheduling failed:', error instanceof Error ? error.message : error);
+    });
     if (session.evaluationJson?.trim() && session.evaluationJson !== '{}' && session.evaluationJson !== 'null') {
       await finalizeTrainerSessionSideEffects(session.id);
       return;
@@ -3129,8 +3276,10 @@ function scheduleTrainerSessionFinalization(sessionId: string): void {
 
   trainerSessionFinalizationTasks.set(sessionId, task);
   void task
-    .catch((error) => {
-      console.error(`[trainer] session finalization failed session=${sessionId}:`, error instanceof Error ? error.message : error);
+    .catch(async (error) => {
+      reportError(error, { task: 'trainer-finalization', stage: 'evaluation', entityId: sessionId });
+      await prisma.trainerSession.update({ where: { id: sessionId }, data: { status: 'failed', failureReason: 'SYSTEM_ERROR:evaluation', completedAt: new Date() } }).catch(persistenceError => reportError(persistenceError, { task: 'trainer-failure-persistence', entityId: sessionId }));
+      recordTrainingEvent(sessionId, 'training_processing_failed', { failure_stage: 'evaluation' });
     })
     .finally(() => {
       if (trainerSessionFinalizationTasks.get(sessionId) === task) {
@@ -3239,7 +3388,7 @@ function buildVoiceCallDetailResponse(session: {
       text: String(line.text || '').trim(),
     }))
     .filter((line) => line.text);
-  const unifiedReport = normalizeUnifiedCallReport(
+  const unifiedReport = normalizeStoredUnifiedCallReport(
     evaluation?.unified_call_report,
     {
       totalScore: score ?? 0,
@@ -3291,10 +3440,16 @@ function buildVoiceCallDetailResponse(session: {
 
 // Health check: verify server is running (e.g. curl http://localhost:3000/health)
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, message: 'Sales Boost server is running' });
+  res.json({ ok: true, message: 'Sales Boost server is running', callPlanTelephonyProvider: resolveCallPlanTelephonyProvider() });
 });
 
-// Read-only, token-gated production diagnostics. Never expose through browser admin auth.
+// Narrow maintenance endpoints use only the independent diagnostic bearer.
+app.get('/api/internal/diagnostics/reports/:kind/:id', (req, res) => { void handleDiagnosticReportReplacement('fetch', req, res); });
+app.post('/api/internal/diagnostics/reports/:kind/:id', (req, res) => { void handleDiagnosticReportReplacement('publish', req, res); });
+app.get('/api/internal/diagnostics/report-operations/:operationId', (req, res) => { void handleDiagnosticReportReplacement('status', req, res); });
+app.post('/api/internal/diagnostics/report-operations/:operationId/rollback', (req, res) => { void handleDiagnosticReportReplacement('rollback', req, res); });
+
+// The original download endpoint remains read-only.
 app.get('/api/internal/diagnostics/:kind/:id', (req, res) => {
   void handleGetDiagnosticCase(req, res);
 });
@@ -3303,21 +3458,21 @@ const bitrixSupportBody = express.urlencoded({ extended: true, limit: '256kb' })
 
 app.post('/api/integrations/bitrix24/support/install', bitrixSupportBody, (req, res) => {
   handleBitrixSupportInstall(req, res).catch((error) => {
-    console.error('[support/bitrix24] install error:', error);
+    reportError(error, { task: '[support/bitrix24] install error' });
     res.status(500).json({ error: 'Не удалось установить интеграцию поддержки.' });
   });
 });
 
 app.post('/api/integrations/bitrix24/support/events', bitrixSupportBody, (req, res) => {
   handleBitrixSupportEvent(req, res).catch((error) => {
-    console.error('[support/bitrix24] event error:', error);
+    reportError(error, { task: '[support/bitrix24] event error' });
     res.status(500).json({ error: 'Не удалось обработать событие Битрикс24.' });
   });
 });
 
 app.get('/api/integrations/bitrix24/support/attachments/:attachmentId', (req, res) => {
   handleDownloadBitrixSupportAttachment(req, res).catch((error) => {
-    console.error('[support/bitrix24] attachment download error:', error);
+    reportError(error, { task: '[support/bitrix24] attachment download error' });
     if (!res.headersSent) res.status(500).json({ error: 'Не удалось загрузить файл.' });
   });
 });
@@ -3334,6 +3489,11 @@ app.post('/voice/dialog', (req, res) => {
 // ── Web training API: start session ──
 app.post('/api/training/web/start', async (req, res) => {
   try {
+    await adminApiAuthMiddleware(req, res, () => {});
+    if (!req.authAccount) return;
+    const manager = await resolveTrainerManager(req);
+    if (!manager) return res.status(403).json({ error: 'Для тренировки требуется профиль сотрудника компании.' });
+    await assertCompanyModule(manager.dealership.holdingId, 'trainer');
     const body = req.body || {};
     const strictness = (body.strictness ?? 'medium') as Strictness;
     const profile = (body.profile ?? 'normal') as WebTrainingProfile;
@@ -3400,7 +3560,8 @@ app.post('/api/training/web/start', async (req, res) => {
       audioBase64,
     });
   } catch (error) {
-    console.error('[web-training] start error:', error);
+    if (error instanceof BillingAccessError) return res.status(403).json({ error: error.message });
+    reportError(error, { task: '[web-training] start error' });
     const msg = error instanceof Error ? error.message : String(error);
 
     // Максимально безопасный fallback: просто текст без внешних вызовов
@@ -3447,7 +3608,7 @@ app.post('/api/training/web/message', async (req, res) => {
 
     res.json(out);
   } catch (error) {
-    console.error('[web-training] message error:', error);
+    reportError(error, { task: '[web-training] message error' });
     const msg = error instanceof Error ? error.message : String(error);
 
     res.json({
@@ -3511,7 +3672,7 @@ app.post('/api/training/web/voice-message', async (req, res) => {
 
     res.json({ ...out, managerTranscript: managerText });
   } catch (error) {
-    console.error('[web-training] voice-message error:', error);
+    reportError(error, { task: '[web-training] voice-message error' });
     const msg = error instanceof Error ? error.message : String(error);
     res.json({
       clientMessage:
@@ -3553,56 +3714,56 @@ app.get('/', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   handleAuthLogin(req, res).catch((error) => {
-    console.error('Auth login error:', error);
+    reportError(error, { task: 'Auth login error' });
     res.status(500).json({ error: 'Ошибка авторизации. Попробуйте позже.' });
   });
 });
 
 app.get('/api/auth/me', (req, res) => {
   handleAuthMe(req, res).catch((error) => {
-    console.error('Auth me error:', error);
+    reportError(error, { task: 'Auth me error' });
     res.status(500).json({ error: 'Ошибка проверки сессии. Попробуйте позже.' });
   });
 });
 
 app.get('/api/public/support/meta', (req, res) => {
   handleGetPublicSupportMeta(req, res).catch((error) => {
-    console.error('Public support meta error:', error);
+    reportError(error, { task: 'Public support meta error' });
     res.status(500).json({ error: 'Не удалось загрузить параметры поддержки.' });
   });
 });
 
 app.post('/api/public/support/tickets', (req, res) => {
   handleCreatePublicSupportTicket(req, res).catch((error) => {
-    console.error('Public support ticket create error:', error);
+    reportError(error, { task: 'Public support ticket create error' });
     res.status(500).json({ error: 'Не удалось создать обращение.' });
   });
 });
 
 app.get('/api/public/support/tickets/:id', (req, res) => {
   handleGetPublicSupportTicket(req, res).catch((error) => {
-    console.error('Public support ticket detail error:', error);
+    reportError(error, { task: 'Public support ticket detail error' });
     res.status(500).json({ error: 'Не удалось загрузить обращение.' });
   });
 });
 
 app.post('/api/public/support/tickets/:id/messages', (req, res) => {
   handleCreatePublicSupportMessage(req, res).catch((error) => {
-    console.error('Public support message create error:', error);
+    reportError(error, { task: 'Public support message create error' });
     res.status(500).json({ error: 'Не удалось отправить сообщение.' });
   });
 });
 
 app.post('/api/public/support/tickets/:id/read', (req, res) => {
   handleMarkPublicSupportTicketRead(req, res).catch((error) => {
-    console.error('Public support ticket read error:', error);
+    reportError(error, { task: 'Public support ticket read error' });
     res.status(500).json({ error: 'Не удалось отметить сообщения прочитанными.' });
   });
 });
 
 app.put('/api/public/support/tickets/:id/rating', (req, res) => {
   handleRatePublicSupportTicket(req, res).catch((error) => {
-    console.error('Public support rating error:', error);
+    reportError(error, { task: 'Public support rating error' });
     res.status(500).json({ error: 'Не удалось сохранить оценку.' });
   });
 });
@@ -3612,7 +3773,7 @@ app.post(
   express.raw({ type: () => true, limit: '10mb' }),
   (req, res) => {
     handleUploadPublicSupportAttachment(req, res).catch((error) => {
-      console.error('Public support attachment upload error:', error);
+      reportError(error, { task: 'Public support attachment upload error' });
       res.status(500).json({ error: 'Не удалось загрузить файл.' });
     });
   },
@@ -3620,7 +3781,7 @@ app.post(
 
 app.get('/api/public/support/tickets/:id/attachments/:attachmentId', (req, res) => {
   handleDownloadPublicSupportAttachment(req, res).catch((error) => {
-    console.error('Public support attachment download error:', error);
+    reportError(error, { task: 'Public support attachment download error' });
     if (!res.headersSent) res.status(500).json({ error: 'Не удалось загрузить файл.' });
   });
 });
@@ -3684,70 +3845,75 @@ app.get('/api/admin/verify', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Verify error:', error);
+    reportError(error, { task: 'Verify error' });
     res.status(500).json({ error: 'Ошибка сервера. Попробуйте позже.' });
   }
 });
 
 app.use('/api/admin', (req, res, next) => {
   adminApiAuthMiddleware(req, res, next).catch((error) => {
-    console.error('Admin API auth error:', error);
+    reportError(error, { task: 'Admin API auth error' });
     res.status(500).json({ error: 'Ошибка проверки доступа. Попробуйте позже.' });
   });
 });
 
+app.use('/api/admin/billing', billingRouter);
+
+app.use(['/api/admin/auto-testing', '/api/admin/realtime-test'], requireTestingSuperadmin);
+app.use('/api/admin/realtime-test/pipecat', createPipecatHypothesisRouter());
+
 app.use('/api/imports', (req, res, next) => {
   adminApiAuthMiddleware(req, res, next).catch((error) => {
-    console.error('Imports API auth error:', error);
+    reportError(error, { task: 'Imports API auth error' });
     res.status(500).json({ error: 'Ошибка проверки доступа. Попробуйте позже.' });
   });
 });
 
 app.use('/api/trainer', (req, res, next) => {
   adminApiAuthMiddleware(req, res, next).catch((error) => {
-    console.error('Trainer API auth error:', error);
+    reportError(error, { task: 'Trainer API auth error' });
     res.status(500).json({ error: 'Ошибка проверки доступа. Попробуйте позже.' });
   });
 });
 
 app.use('/api/support', (req, res, next) => {
   adminApiAuthMiddleware(req, res, next).catch((error) => {
-    console.error('Support API auth error:', error);
+    reportError(error, { task: 'Support API auth error' });
     res.status(500).json({ error: 'Ошибка проверки доступа. Попробуйте позже.' });
   });
 });
 
 app.get('/api/support/meta', (req, res) => {
   handleGetSupportMeta(req, res).catch((error) => {
-    console.error('Support meta error:', error);
+    reportError(error, { task: 'Support meta error' });
     res.status(500).json({ error: 'Не удалось загрузить параметры поддержки.' });
   });
 });
 
 app.get('/api/support/tickets', (req, res) => {
   handleListSupportTickets(req, res).catch((error) => {
-    console.error('Support ticket list error:', error);
+    reportError(error, { task: 'Support ticket list error' });
     res.status(500).json({ error: 'Не удалось загрузить обращения.' });
   });
 });
 
 app.post('/api/support/tickets', (req, res) => {
   handleCreateSupportTicket(req, res).catch((error) => {
-    console.error('Support ticket create error:', error);
+    reportError(error, { task: 'Support ticket create error' });
     res.status(500).json({ error: 'Не удалось создать обращение.' });
   });
 });
 
 app.get('/api/support/tickets/:id', (req, res) => {
   handleGetSupportTicket(req, res).catch((error) => {
-    console.error('Support ticket detail error:', error);
+    reportError(error, { task: 'Support ticket detail error' });
     res.status(500).json({ error: 'Не удалось загрузить обращение.' });
   });
 });
 
 app.post('/api/support/tickets/:id/messages', (req, res) => {
   handleCreateSupportMessage(req, res).catch((error) => {
-    console.error('Support message create error:', error);
+    reportError(error, { task: 'Support message create error' });
     res.status(500).json({ error: 'Не удалось отправить сообщение.' });
   });
 });
@@ -3757,7 +3923,7 @@ app.post(
   express.raw({ type: () => true, limit: '10mb' }),
   (req, res) => {
     handleUploadSupportAttachment(req, res).catch((error) => {
-      console.error('Support attachment upload error:', error);
+      reportError(error, { task: 'Support attachment upload error' });
       res.status(500).json({ error: 'Не удалось загрузить файл.' });
     });
   },
@@ -3765,28 +3931,28 @@ app.post(
 
 app.get('/api/support/attachments/:attachmentId', (req, res) => {
   handleDownloadSupportAttachment(req, res).catch((error) => {
-    console.error('Support attachment download error:', error);
+    reportError(error, { task: 'Support attachment download error' });
     if (!res.headersSent) res.status(500).json({ error: 'Не удалось загрузить файл.' });
   });
 });
 
 app.post('/api/support/tickets/:id/read', (req, res) => {
   handleMarkSupportTicketRead(req, res).catch((error) => {
-    console.error('Support ticket read error:', error);
+    reportError(error, { task: 'Support ticket read error' });
     res.status(500).json({ error: 'Не удалось отметить сообщения прочитанными.' });
   });
 });
 
 app.post('/api/support/tickets/:id/close', (req, res) => {
   handleCloseSupportTicket(req, res).catch((error) => {
-    console.error('Support ticket close error:', error);
+    reportError(error, { task: 'Support ticket close error' });
     res.status(500).json({ error: 'Не удалось закрыть обращение.' });
   });
 });
 
 app.put('/api/support/tickets/:id/rating', (req, res) => {
   handleRateSupportTicket(req, res).catch((error) => {
-    console.error('Support ticket rating error:', error);
+    reportError(error, { task: 'Support ticket rating error' });
     res.status(500).json({ error: 'Не удалось сохранить оценку.' });
   });
 });
@@ -3797,6 +3963,39 @@ app.post('/api/admin/product-events', async (req, res) => {
     if (!event) return res.status(400).json({ error: 'Некорректное событие аналитики.' });
     const context = await getProductEventContext(req);
     if (!context) return res.status(403).json({ error: 'Роль пользователя недоступна.' });
+    // Attribute entity views to the entity's scope, after checking the same access as its page.
+    const isSuper = req.authAccount!.memberships.some(item => item.role === 'platform_superadmin');
+    const branchAccess: Prisma.DealershipWhereInput = isSuper ? {} : context.role === 'holding_admin' ? { holdingId: context.holdingId ?? '' } : { id: context.dealershipId ?? '' };
+    if (event.targetId && event.targetType === 'company') {
+      if (!isSuper && event.targetId !== context.holdingId) return res.status(403).json({ error: 'Компания недоступна.' });
+      context.holdingId = event.targetId;
+    }
+    if (event.targetId && event.targetType === 'branch') {
+      const branch = await prisma.dealership.findFirst({ where: { AND: [{ id: event.targetId, isDeleted: false }, branchAccess] }, select: { id: true, holdingId: true } });
+      if (!branch) return res.status(403).json({ error: 'Точка недоступна.' });
+      context.holdingId = branch.holdingId; context.dealershipId = branch.id;
+    }
+    if (event.targetId && event.targetType === 'employee') {
+      const employee = await prisma.managerProfile.findFirst({ where: { OR: [{ id: event.targetId }, { accountId: event.targetId }], dealership: branchAccess, ...(context.role === 'manager' ? { accountId: context.accountId } : {}) }, select: { id: true, dealershipId: true, dealership: { select: { holdingId: true } } } });
+      if (!employee) return res.status(403).json({ error: 'Сотрудник недоступен.' });
+      context.holdingId = employee.dealership.holdingId; context.dealershipId = employee.dealershipId; context.managerId = employee.id;
+    }
+    if (event.targetId && event.targetType === 'voice_call') {
+      const numericId = Number(event.targetId.replace(/^call-/, ''));
+      const call = await prisma.voiceCallSession.findFirst({ where: { AND: [Number.isSafeInteger(numericId) ? { id: numericId } : { callId: event.targetId }, buildVoiceCallSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] }, select: { dealershipId: true, managerId: true, dealership: { select: { holdingId: true } } } });
+      if (!call) return res.status(403).json({ error: 'Отчёт недоступен.' });
+      context.holdingId = call.dealership?.holdingId ?? null; context.dealershipId = call.dealershipId; context.managerId = call.managerId;
+    }
+    if (event.targetId && event.targetType === 'trainer_session') {
+      const session = await prisma.trainerSession.findFirst({ where: { AND: [{ id: event.targetId.replace(/^trainer-/, '') }, buildTrainerSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] }, select: { companyId: true, branchId: true, employeeId: true } });
+      if (!session) return res.status(403).json({ error: 'Отчёт недоступен.' });
+      context.holdingId = session.companyId; context.dealershipId = session.branchId; context.managerId = session.employeeId;
+    }
+    if (event.eventName === 'trainer_opened' && context.managerId) {
+      const plan = await prisma.trainerDailyPlan.findUnique({ where: { employeeId_planDate: { employeeId: context.managerId, planDate: trainerPlanDate(new Date()) } }, select: { sessionsJson: true } });
+      const items = safeArray<{ status?: string }>(plan?.sessionsJson);
+      event.properties = { ...event.properties, has_daily_plan: !!plan, plan_items_done: Math.min(3, items.filter(item => item.status === 'completed').length) };
+    }
     const deduplicationKey = event.eventName === 'session_started' && event.clientSessionId
       ? `session_started:${context.accountId}:${event.clientSessionId}`
       : null;
@@ -4059,7 +4258,7 @@ app.get('/api/trainer/profile', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('trainer/profile error:', error);
+    reportError(error, { task: 'trainer/profile error' });
     res.status(500).json({ error: 'Не удалось загрузить профиль тренажёра.' });
   }
 });
@@ -4086,7 +4285,7 @@ app.get('/api/trainer/scenarios', async (req, res) => {
       })),
     });
   } catch (error) {
-    console.error('trainer/scenarios error:', error);
+    reportError(error, { task: 'trainer/scenarios error' });
     res.status(500).json({ error: 'Не удалось загрузить сценарии.' });
   }
 });
@@ -4105,7 +4304,7 @@ app.get('/api/trainer/plan/today', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('trainer/plan/today error:', error);
+    reportError(error, { task: 'trainer/plan/today error' });
     res.status(500).json({ error: 'Не удалось загрузить план дня.' });
   }
 });
@@ -4132,7 +4331,7 @@ app.get('/api/trainer/history', async (req, res) => {
     const catalog = await getCallReportProblemCatalog(prisma);
     res.json({ items: sessions.map(trainerSessionSummary) });
   } catch (error) {
-    console.error('trainer/history error:', error);
+    reportError(error, { task: 'trainer/history error' });
     res.status(500).json({ error: 'Не удалось загрузить историю тренировок.' });
   }
 });
@@ -4141,6 +4340,8 @@ app.post('/api/trainer/session/start', async (req, res) => {
   try {
     const manager = await resolveTrainerManager(req);
     if (!manager) return res.status(404).json({ error: 'Профиль менеджера не найден.' });
+
+    await assertCompanyModule(manager.dealership.holdingId, 'trainer');
 
     const body = req.body || {};
     const sessionType = body.sessionType === 'plan' ? 'plan' as const : 'free' as const;
@@ -4235,21 +4436,7 @@ app.post('/api/trainer/session/start', async (req, res) => {
       include: { scenario: { select: { id: true, name: true } } },
     });
 
-    void recordProductEvent({
-      eventName: 'training_started',
-      accountId: manager.accountId,
-      role: 'manager',
-      holdingId: manager.dealership.holdingId,
-      dealershipId: manager.dealershipId,
-      managerId: manager.id,
-      targetType: 'trainer_session',
-      targetId: session.id,
-      properties: { session_type: session.sessionType },
-      deduplicationKey: `training_started:${session.id}`,
-      occurredAt: session.startedAt,
-    }).catch((error) => {
-      console.warn('[analytics] failed to record training start:', error instanceof Error ? error.message : error);
-    });
+    recordTrainingEvent(session.id, 'training_started');
 
     if (sessionType === 'plan' && plan && planItem) {
       const nextItems = planItems.map((item) => item.id === planItem?.id
@@ -4265,8 +4452,10 @@ app.post('/api/trainer/session/start', async (req, res) => {
       sessionId: session.id,
       replyMode,
       ttsVoice,
-    }).catch((error) => {
-      console.error('trainer/session/start initial dialog error:', error);
+    }).catch(async (error) => {
+      reportError(error, { task: 'trainer/session/start initial dialog error', stage: 'dialog', entityId: session.id });
+      await prisma.trainerSession.update({ where: { id: session.id }, data: { status: 'failed', failureReason: 'SYSTEM_ERROR:dialog', completedAt: new Date() } }).catch(persistenceError => reportError(persistenceError, { task: 'trainer-failure-persistence', entityId: session.id }));
+      recordTrainingEvent(session.id, 'training_processing_failed', { failure_stage: 'dialog' });
       return null;
     });
 
@@ -4279,7 +4468,8 @@ app.post('/api/trainer/session/start', async (req, res) => {
       initialMessage: null,
     });
   } catch (error) {
-    console.error('trainer/session/start error:', error);
+    if (error instanceof BillingAccessError) return res.status(403).json({ error: error.message });
+    reportError(error, { task: 'trainer/session/start error' });
     res.status(500).json({ error: 'Не удалось запустить тренировку.' });
   }
 });
@@ -4300,7 +4490,7 @@ app.get('/api/trainer/session/:id/dialog', async (req, res) => {
         replyMode: 'text+voice',
         ttsVoice: 'male',
       }).catch((error) => {
-        console.error('trainer/session/dialog recovery error:', error);
+        reportError(error, { task: 'trainer/session/dialog recovery error' });
       });
     }
     res.json({
@@ -4309,13 +4499,12 @@ app.get('/api/trainer/session/:id/dialog', async (req, res) => {
       transcript,
     });
   } catch (error) {
-    console.error('trainer/session/dialog error:', error);
+    reportError(error, { task: 'trainer/session/dialog error' });
     res.status(500).json({ error: 'Не удалось загрузить диалог тренировки.' });
   }
 });
 
 app.post('/api/trainer/session/:id/voice-message', async (req, res) => {
-  let lockedSessionId: string | null = null;
   try {
     const requestStartedAt = Date.now();
     console.log(`[trainer] voice-message received session=${String(req.params.id)}`);
@@ -4338,77 +4527,41 @@ app.post('/api/trainer/session/:id/voice-message', async (req, res) => {
     if (!audioBase64 || typeof audioBase64 !== 'string') {
       return res.status(400).json({ error: 'audioBase64 обязателен' });
     }
-    if (trainerTurnTasks.has(session.id)) {
-      return res.status(409).json({ error: 'Предыдущая реплика ещё обрабатывается. Дождитесь ответа клиента.' });
-    }
-    trainerTurnTasks.add(session.id);
-    lockedSessionId = session.id;
-
-    // The opening client turn must be persisted before the manager can reply.
-    // Otherwise both async operations can overwrite transcriptJson.
-    await ensureTrainerDialogInitialized({
-      sessionId: session.id,
-      replyMode,
-      ttsVoice,
-    });
-
     const isPcm = String(mimeType || '').toLowerCase().includes('audio/pcm');
 
     // Always finish STT before asking the text agent. The browser's stop-recording
     // action is the only end-of-turn signal; silence inside the recording is ignored.
-    let tmpPath = '';
     let sttAudioBase64 = audioBase64;
     let sttMimeType = mimeType || 'audio/webm';
     if (isPcm) {
       sttAudioBase64 = wavBase64FromPcm16Base64(audioBase64);
       sttMimeType = 'audio/wav';
-      tmpPath = path.join(os.tmpdir(), `trainer-voice-${Date.now()}.wav`);
-    } else {
-      const ext = mimeType?.includes('ogg') ? 'ogg' : mimeType?.includes('mp4') ? 'm4a' : mimeType?.includes('wav') ? 'wav' : 'webm';
-      tmpPath = path.join(os.tmpdir(), `trainer-voice-${Date.now()}.${ext}`);
     }
     const buf = Buffer.from(sttAudioBase64, 'base64');
     if (buf.length < 512) {
       return res.status(400).json({ error: 'Слишком короткое голосовое сообщение. Запишите ещё раз.' });
     }
-    await fs.promises.writeFile(tmpPath, buf);
     console.log(`[trainer] voice-message audio saved session=${session.id} bytes=${buf.length} mime=${sttMimeType}`);
 
-    let managerText = '';
-    try {
-      console.log(`[trainer] STT start session=${session.id}`);
-      managerText = await withCostContext(
-        { entityType: 'trainer_session', entityId: session.id, stage: 'manager_stt' },
-        () => withTimeout(transcribeVoiceFast(tmpPath), 30000, 'Trainer STT'),
-      );
-      console.log(`[trainer] STT done session=${session.id} chars=${managerText.length}`);
-    } finally {
-      fs.promises.unlink(tmpPath).catch(() => {});
-    }
-    if (!managerText.trim()) {
-      return res.status(400).json({ error: 'Не удалось распознать речь. Говорите чуть громче и дольше, затем попробуйте снова.' });
-    }
-
-    const out = await runTrainerSessionTurn({
+    const out = await processTrainerVoiceMessage({
       sessionId: session.id,
-      managerText,
       durationSec,
       replyMode,
       ttsVoice,
-      managerAudioBase64: sttAudioBase64,
-      managerAudioMimeType: sttMimeType,
+      audioBase64: sttAudioBase64,
+      mimeType: sttMimeType,
     });
-    console.log(`[trainer] voice-message done session=${session.id} ms=${Date.now() - requestStartedAt}`);
+    console.log(`[trainer] voice-message done session=${session.id} ms=${Date.now() - requestStartedAt} timings=${JSON.stringify(out.timings)}`);
     res.json(out);
   } catch (error) {
-    console.error('trainer/session/voice-message error:', error);
+    reportError(error, { task: 'trainer/session/voice-message error' });
     const message = error instanceof Error ? error.message : '';
+    const status = (error as { status?: number })?.status;
+    if (status && [400, 409, 413, 429].includes(status)) return res.status(status).json({ error: message });
     if (message.includes('timeout') || message.includes('TIMEOUT') || message.includes('Timeout')) {
       return res.status(504).json({ error: 'Сервис ответа клиента не успел. Отправьте сообщение ещё раз.' });
     }
     res.status(500).json({ error: 'Не удалось обработать голосовое сообщение.' });
-  } finally {
-    if (lockedSessionId) trainerTurnTasks.delete(lockedSessionId);
   }
 });
 
@@ -4421,6 +4574,7 @@ app.get('/api/trainer/session/:id/report', async (req, res) => {
       include: { scenario: { select: { id: true, name: true } } },
     });
     if (!session) return res.status(404).json({ error: 'Тренировка не найдена.' });
+    const recording = await trainerRecordingService.forReport(session.id, session.status);
     if (
       (session.status === 'completed' || session.status === 'failed')
       && (!session.evaluationJson?.trim() || session.evaluationJson === '{}' || session.evaluationJson === 'null')
@@ -4431,6 +4585,7 @@ app.get('/api/trainer/session/:id/report', async (req, res) => {
     res.json({
       item: {
         ...trainerSessionSummary(session),
+        ...recording,
         caseContext: safeJsonParseLocal<Record<string, unknown>>(session.caseContextJson, {}),
         transcript: safeArray(session.transcriptJson),
         dimensions: safeJsonParseLocal<Record<string, unknown> | null>(session.dimensionsJson, null),
@@ -4444,7 +4599,7 @@ app.get('/api/trainer/session/:id/report', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('trainer/session/report error:', error);
+    reportError(error, { task: 'trainer/session/report error' });
     res.status(500).json({ error: 'Не удалось загрузить отчёт тренировки.' });
   }
 });
@@ -4468,7 +4623,7 @@ app.get('/api/trainer/session/:id/audit-detail', async (req, res) => {
     }
     res.json({ item: await buildTrainerAuditDetailItem(session) });
   } catch (error) {
-    console.error('trainer/session/audit-detail error:', error);
+    reportError(error, { task: 'trainer/session/audit-detail error' });
     res.status(500).json({ error: 'Не удалось загрузить отчёт тренировки.' });
   }
 });
@@ -4506,644 +4661,785 @@ async function handleFinishTrainerSession(req: express.Request, res: express.Res
     }
     res.json({ session: trainerSessionSummary(updated) });
   } catch (error) {
-    console.error('trainer/session/finish error:', error);
+    reportError(error, { task: 'trainer/session/finish error' });
     res.status(500).json({ error: 'Не удалось завершить тренировку.' });
   }
 }
 
+app.post('/api/trainer/session/:id/cancel', async (req, res) => {
+  try {
+    const employee = await resolveTrainerManager(req);
+    if (!employee) return res.status(404).json({ error: 'Профиль сотрудника не найден.' });
+    const updated = await prisma.trainerSession.updateMany({ where: { id: String(req.params.id), employeeId: employee.id, status: { in: ['in_progress', 'paused'] } }, data: { status: 'cancelled', completedAt: new Date() } });
+    if (!updated.count) return res.status(409).json({ error: 'Тренировка уже завершена или недоступна.' });
+    closeElevenLabsAgentConversation(String(req.params.id));
+    recordTrainingEvent(String(req.params.id), 'training_cancelled');
+    return res.json({ ok: true });
+  } catch (error) { reportError(error, { task: 'trainer-cancel' }); return res.status(500).json({ error: 'Не удалось отменить тренировку.' }); }
+});
 app.post('/api/trainer/session/:id/finish', handleFinishTrainerSession);
 // Backward compatibility for an already loaded frontend bundle.
 app.post('/api/trainer/session/:id/abandon', handleFinishTrainerSession);
 
 app.post('/api/imports/analyze-source', (req, res) => {
   handleAnalyzeImportSource(req, res).catch((error) => {
-    console.error('Analyze import source error:', error);
+    reportError(error, { task: 'Analyze import source error' });
     res.status(500).json({ error: 'Не удалось проанализировать источник.' });
   });
 });
 
 app.post('/api/imports/generate-tag-rule', (req, res) => {
   handleGenerateImportTagRule(req, res).catch((error) => {
-    console.error('Generate import tag rule error:', error);
+    reportError(error, { task: 'Generate import tag rule error' });
     res.status(500).json({ error: 'Не удалось сформировать правило.' });
   });
 });
 
 app.post('/api/imports/generate-tag-rules', (req, res) => {
   handleGenerateImportTagRules(req, res).catch((error) => {
-    console.error('Generate import tag rules error:', error);
+    reportError(error, { task: 'Generate import tag rules error' });
     res.status(500).json({ error: 'Не удалось сформировать правила.' });
   });
 });
 
 app.post('/api/imports/test-tag-rules', (req, res) => {
   handleTestImportTagRules(req, res).catch((error) => {
-    console.error('Test import tag rules error:', error);
+    reportError(error, { task: 'Test import tag rules error' });
     res.status(500).json({ error: 'Не удалось протестировать правила тегов.' });
   });
 });
 
 app.post('/api/imports/preview', (req, res) => {
   handlePreviewImportConfig(req, res).catch((error) => {
-    console.error('Preview import config error:', error);
+    reportError(error, { task: 'Preview import config error' });
     res.status(500).json({ error: 'Не удалось построить preview.' });
   });
 });
 
 app.get('/api/imported-items/tags', (req, res, next) => {
   adminApiAuthMiddleware(req, res, next).catch((error) => {
-    console.error('Imported tags API auth error:', error);
+    reportError(error, { task: 'Imported tags API auth error' });
     res.status(500).json({ error: 'Ошибка проверки доступа. Попробуйте позже.' });
   });
 }, (req, res) => {
   handleListImportedTags(req, res).catch((error) => {
-    console.error('List imported tags error:', error);
+    reportError(error, { task: 'List imported tags error' });
     res.status(500).json({ error: 'Не удалось загрузить теги.' });
   });
 });
 
 app.get('/api/imported-items', (req, res, next) => {
   adminApiAuthMiddleware(req, res, next).catch((error) => {
-    console.error('Imported items API auth error:', error);
+    reportError(error, { task: 'Imported items API auth error' });
     res.status(500).json({ error: 'Ошибка проверки доступа. Попробуйте позже.' });
   });
 }, (req, res) => {
   handleListImportedItems(req, res).catch((error) => {
-    console.error('List imported items error:', error);
+    reportError(error, { task: 'List imported items error' });
     res.status(500).json({ error: 'Не удалось загрузить данные.' });
   });
 });
 
 app.get('/api/imports', (req, res) => {
   handleListImports(req, res).catch((error) => {
-    console.error('List imports error:', error);
+    reportError(error, { task: 'List imports error' });
     res.status(500).json({ error: 'Не удалось загрузить импорты.' });
   });
 });
 
 app.get('/api/admin/call-settings/customer-profiles', (req, res) => {
   handleListCallCustomerProfiles(req, res).catch((error) => {
-    console.error('List call customer profiles error:', error);
+    reportError(error, { task: 'List call customer profiles error' });
     res.status(500).json({ error: 'Не удалось загрузить профили клиентов.' });
   });
 });
 
 app.get('/api/admin/call-settings/customer-voices', (req, res) => {
   handleListCallCustomerVoices(req, res).catch((error) => {
-    console.error('List call customer voices error:', error);
+    reportError(error, { task: 'List call customer voices error' });
     res.status(500).json({ error: 'Не удалось загрузить голоса клиентов.' });
   });
 });
 
 app.post('/api/admin/call-settings/customer-voices', (req, res) => {
   handleCreateCallCustomerVoice(req, res).catch((error) => {
-    console.error('Create call customer voice error:', error);
+    reportError(error, { task: 'Create call customer voice error' });
     res.status(500).json({ error: 'Не удалось создать голос клиента.' });
   });
 });
 
 app.patch('/api/admin/call-settings/customer-voices/:id', (req, res) => {
   handleUpdateCallCustomerVoice(req, res).catch((error) => {
-    console.error('Update call customer voice error:', error);
+    reportError(error, { task: 'Update call customer voice error' });
     res.status(500).json({ error: 'Не удалось обновить голос клиента.' });
   });
 });
 
 app.delete('/api/admin/call-settings/customer-voices/:id', (req, res) => {
   handleDeleteCallCustomerVoice(req, res).catch((error) => {
-    console.error('Delete call customer voice error:', error);
+    reportError(error, { task: 'Delete call customer voice error' });
     res.status(500).json({ error: 'Не удалось удалить голос клиента.' });
   });
 });
 
 app.post('/api/admin/call-settings/customer-profiles', (req, res) => {
   handleCreateCallCustomerProfile(req, res).catch((error) => {
-    console.error('Create call customer profile error:', error);
+    reportError(error, { task: 'Create call customer profile error' });
     res.status(500).json({ error: 'Не удалось создать профиль клиента.' });
   });
 });
 
 app.patch('/api/admin/call-settings/customer-profiles/:id', (req, res) => {
   handleUpdateCallCustomerProfile(req, res).catch((error) => {
-    console.error('Update call customer profile error:', error);
+    reportError(error, { task: 'Update call customer profile error' });
     res.status(500).json({ error: 'Не удалось обновить профиль клиента.' });
   });
 });
 
 app.delete('/api/admin/call-settings/customer-profiles/:id', (req, res) => {
   handleDeleteCallCustomerProfile(req, res).catch((error) => {
-    console.error('Delete call customer profile error:', error);
+    reportError(error, { task: 'Delete call customer profile error' });
     res.status(500).json({ error: 'Не удалось удалить профиль клиента.' });
   });
 });
 
 app.get('/api/admin/call-settings/scripts', (req, res) => {
   handleListCallScripts(req, res).catch((error) => {
-    console.error('List call scripts error:', error);
+    reportError(error, { task: 'List call scripts error' });
     res.status(500).json({ error: 'Не удалось загрузить скрипты.' });
   });
 });
 
 app.get('/api/admin/evaluation-checklists', (req, res) => {
   handleListEvaluationChecklists(req, res).catch((error) => {
-    console.error('List evaluation checklists error:', error);
+    reportError(error, { task: 'List evaluation checklists error' });
     res.status(500).json({ error: 'Не удалось загрузить чек-листы.' });
   });
 });
 
 app.post('/api/admin/evaluation-checklists', (req, res) => {
   handleCreateEvaluationChecklist(req, res).catch((error) => {
-    console.error('Create evaluation checklist error:', error);
+    reportError(error, { task: 'Create evaluation checklist error' });
     res.status(500).json({ error: 'Не удалось создать чек-лист.' });
   });
 });
 
 app.patch('/api/admin/evaluation-checklists/:id', (req, res) => {
   handleUpdateEvaluationChecklist(req, res).catch((error) => {
-    console.error('Update evaluation checklist error:', error);
+    reportError(error, { task: 'Update evaluation checklist error' });
     res.status(500).json({ error: 'Не удалось обновить чек-лист.' });
   });
 });
 
 app.delete('/api/admin/evaluation-checklists/:id', (req, res) => {
   handleArchiveEvaluationChecklist(req, res).catch((error) => {
-    console.error('Archive evaluation checklist error:', error);
+    reportError(error, { task: 'Archive evaluation checklist error' });
     res.status(500).json({ error: 'Не удалось архивировать чек-лист.' });
   });
 });
 
 app.get('/api/admin/demo-call/config', (req, res) => {
   handleGetDemoCallAdminConfiguration(req, res).catch((error) => {
-    console.error('Get demo call configuration error:', error);
+    reportError(error, { task: 'Get demo call configuration error' });
     res.status(500).json({ error: 'Не удалось загрузить настройки демо-стенда.' });
   });
 });
 
 app.put('/api/admin/demo-call/voices/:id', (req, res) => {
   handleUpdateDemoCallVoice(req, res).catch((error) => {
-    console.error('Update demo call voice error:', error);
+    reportError(error, { task: 'Update demo call voice error' });
     res.status(500).json({ error: 'Не удалось обновить голос демо-стенда.' });
   });
 });
 
 app.put('/api/admin/demo-call/profile', (req, res) => {
   handleUpdateDemoCallProfile(req, res).catch((error) => {
-    console.error('Update demo call profile error:', error);
+    reportError(error, { task: 'Update demo call profile error' });
     res.status(500).json({ error: 'Не удалось обновить профиль демо-стенда.' });
   });
 });
 
 app.put('/api/admin/demo-call/script', (req, res) => {
   handleUpdateDemoCallScript(req, res).catch((error) => {
-    console.error('Update demo call script error:', error);
+    reportError(error, { task: 'Update demo call script error' });
     res.status(500).json({ error: 'Не удалось обновить скрипт демо-стенда.' });
   });
 });
 
 app.post('/api/admin/call-settings/scripts', (req, res) => {
   handleCreateCallScript(req, res).catch((error) => {
-    console.error('Create call script error:', error);
+    reportError(error, { task: 'Create call script error' });
     res.status(500).json({ error: 'Не удалось создать скрипт.' });
   });
 });
 
 app.patch('/api/admin/call-settings/scripts/:id', (req, res) => {
   handleUpdateCallScript(req, res).catch((error) => {
-    console.error('Update call script error:', error);
+    reportError(error, { task: 'Update call script error' });
     res.status(500).json({ error: 'Не удалось обновить скрипт.' });
   });
 });
 
 app.delete('/api/admin/call-settings/scripts/:id', (req, res) => {
   handleDeleteCallScript(req, res).catch((error) => {
-    console.error('Delete call script error:', error);
+    reportError(error, { task: 'Delete call script error' });
     res.status(500).json({ error: 'Не удалось удалить скрипт.' });
   });
 });
 
 app.get('/api/admin/call-settings/plan-options', (req, res) => {
   handleGetCallPlanOptions(req, res).catch((error) => {
-    console.error('Get call plan options error:', error);
+    reportError(error, { task: 'Get call plan options error' });
     res.status(500).json({ error: 'Не удалось загрузить данные плана прозвона.' });
   });
 });
 
 app.get('/api/admin/call-settings/plans', (req, res) => {
   handleListCallPlans(req, res).catch((error) => {
-    console.error('List call plans error:', error);
+    reportError(error, { task: 'List call plans error' });
     res.status(500).json({ error: 'Не удалось загрузить планы прозвона.' });
   });
 });
 
 app.post('/api/admin/call-settings/plans', (req, res) => {
   handleCreateCallPlan(req, res).catch((error) => {
-    console.error('Create call plan error:', error);
+    reportError(error, { task: 'Create call plan error' });
     res.status(500).json({ error: 'Не удалось создать план прозвона.' });
   });
 });
 
 app.patch('/api/admin/call-settings/plans/:id', (req, res) => {
   handleUpdateCallPlan(req, res).catch((error) => {
-    console.error('Update call plan error:', error);
+    reportError(error, { task: 'Update call plan error' });
     res.status(500).json({ error: 'Не удалось обновить план прозвона.' });
   });
 });
 
 app.delete('/api/admin/call-settings/plans/:id', (req, res) => {
   handleDeleteCallPlan(req, res).catch((error) => {
-    console.error('Delete call plan error:', error);
+    reportError(error, { task: 'Delete call plan error' });
     res.status(500).json({ error: 'Не удалось удалить план прозвона.' });
   });
 });
 
 app.post('/api/admin/call-settings/plans/:id/initiate', (req, res) => {
   handleInitiateCallPlan(req, res).catch((error) => {
-    console.error('Initiate call plan error:', error);
+    reportError(error, { task: 'Initiate call plan error' });
     res.status(500).json({ error: 'Не удалось инициировать прозвон.' });
   });
 });
 
 app.get('/api/admin/call-settings/plans/:id/prompt-preview', (req, res) => {
   handlePreviewCallPlanPrompt(req, res).catch((error) => {
-    console.error('Preview call plan prompt error:', error);
+    reportError(error, { task: 'Preview call plan prompt error' });
     res.status(500).json({ error: 'Не удалось сгенерировать промпт.' });
   });
 });
 
 app.get('/api/admin/call-settings/plans/:id/calls', (req, res) => {
   handleListCallPlanCalls(req, res).catch((error) => {
-    console.error('List call plan calls error:', error);
+    reportError(error, { task: 'List call plan calls error' });
     res.status(500).json({ error: 'Не удалось загрузить историю прозвона.' });
+  });
+});
+
+app.post('/api/admin/call-settings/plans/:id/calls/live-ticket', (req, res) => {
+  void handleCallPlanHistoryTicket(req, res).catch((error) => {
+    reportError(error, { task: 'Call plan history ticket error' });
+    res.status(500).json({ error: 'Не удалось подключить историю прозвона.' });
   });
 });
 
 app.delete('/api/admin/call-settings/plans/:id/calls/:callId', (req, res) => {
   handleDeleteCallPlanCall(req, res).catch((error) => {
-    console.error('Delete call plan history item error:', error);
+    reportError(error, { task: 'Delete call plan history item error' });
     res.status(500).json({ error: 'Не удалось удалить запись истории прозвона.' });
   });
 });
 
 app.get('/api/admin/call-settings/plans/:id/schedule', (req, res) => {
   handleGetCallPlanSchedule(req, res).catch((error) => {
-    console.error('Get call plan schedule error:', error);
+    reportError(error, { task: 'Get call plan schedule error' });
     res.status(500).json({ error: 'Не удалось загрузить расписание прозвона.' });
   });
 });
 
 app.post('/api/admin/call-settings/plans/:id/schedule/:callId/recreate', (req, res) => {
   handleRecreateCallPlanScheduleCall(req, res).catch((error) => {
-    console.error('Recreate call plan schedule call error:', error);
+    reportError(error, { task: 'Recreate call plan schedule call error' });
     res.status(500).json({ error: 'Не удалось пересоздать расписание прозвона.' });
   });
 });
 
+const trainerAutoTesting = createTrainerAutoTesting({
+  canRun: () => Boolean(config.openaiApiKey || config.proxyApiKey),
+  async loadBuiltins() {
+    const voices = await prisma.callCustomerVoice.findMany({ where: { isEnabled: true, isDeleted: false }, select: { id: true, name: true, elevenLabsCode: true, openaiCode: true }, orderBy: { id: 'asc' } });
+    return trainerBuiltinSources(voices);
+  },
+  async loadSource(req, id) {
+    const session = await prisma.trainerSession.findFirst({ where: { AND: [{ id }, buildTrainerSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] }, include: { scenario: { select: { id: true, name: true } } } });
+    if (!session) throw new Error('Тренировка-образец не найдена или недоступна.');
+    const context = safeJsonParseLocal<Record<string, unknown>>(session.caseContextJson, {});
+    if (!context.scenario || !context.clientProfile) throw new Error('В образце нет сохранённого сценария и профиля клиента.');
+    delete context.runtime; delete context.dialogTitle;
+    return { id: session.id, name: `${session.scenario?.name || 'Сценарий'} · ${String((context.clientProfile as Record<string, unknown>).name || 'Клиент')}`, companyId: session.companyId, context,
+      female: resolveTrainerVoiceSelection(context, config.ttsProvider).fallbackVoice === 'female' };
+  },
+  async listSources(req) {
+    const sessions = await prisma.trainerSession.findMany({ where: { AND: [buildTrainerSessionScopeWhere(req.authAccount, getActiveAdminRole(req)), ...(req.query.holdingId ? [{ companyId: String(req.query.holdingId) }] : [])] }, orderBy: { startedAt: 'desc' }, take: 100, include: { scenario: { select: { id: true, name: true } } } });
+    return sessions.map((session) => {
+      const context = safeJsonParseLocal<Record<string, unknown>>(session.caseContextJson, {});
+      return { id: session.id, name: `${session.scenario?.name || 'Сценарий'} · ${String((context.clientProfile as Record<string, unknown> | undefined)?.name || 'Клиент')} · ${session.startedAt.toLocaleDateString('ru-RU')}`, companyId: session.companyId, female: resolveTrainerVoiceSelection(context, config.ttsProvider).fallbackVoice === 'female' };
+    });
+  },
+  async createSession(source, id, signal) {
+    const original = isTrainerBuiltinSource(source.id) ? createBuiltinTrainerSimulationRow(id, source.context)
+      : await prisma.trainerSession.findUniqueOrThrow({ where: { id: source.id }, include: { scenario: { select: { id: true, name: true } } } });
+    const store = new TrainerSimulationStore({ ...original, id, status: 'in_progress', caseContextJson: JSON.stringify(source.context), transcriptJson: '[]', elevenLabsConversationId: null, evaluationJson: null, score: null, finalPoints: null, failureReason: null, startedAt: new Date(), completedAt: null }, signal);
+    const stop = () => closeElevenLabsAgentConversation(id);
+    signal.addEventListener('abort', stop, { once: true });
+    return {
+      async initialize() { await withCostContext({ entityType: 'trainer_autotest', entityId: id, stage: 'initialization' }, () => initializeTrainerDialog({ sessionId: id, replyMode: 'text+voice', ttsVoice: 'male', simulation: store })); },
+      async voice(audio) {
+        const result = await processTrainerVoiceMessage({ sessionId: id, audioBase64: audio.audioBase64, mimeType: audio.mimeType, durationSec: null, replyMode: 'text+voice', ttsVoice: 'male', simulation: store });
+        return { endConversation: result.endConversation };
+      },
+      snapshot() { return { transcript: safeArray<TrainerTestTurn>(store.row.transcriptJson), voices: [...store.voices], expectedVoice: resolveTrainerVoiceSelection(source.context, config.ttsProvider) }; },
+      close() { store.closed = true; signal.removeEventListener('abort', stop); closeElevenLabsAgentConversation(id); },
+    };
+  },
+  synthesize: synthesizeTrainerFixture,
+});
+const reportAutoTesting = createReportAutoTesting();
+app.post('/api/admin/auto-testing/report/runs', (req, res) => { void reportAutoTesting.handle(req, res, 'start'); });
+app.get('/api/admin/auto-testing/report/runs', (req, res) => { void reportAutoTesting.handle(req, res, 'history'); });
+app.get('/api/admin/auto-testing/report/runs/:runId', (req, res) => { void reportAutoTesting.handle(req, res, 'get'); });
+app.get('/api/admin/auto-testing/report/runs/:runId/compare', (req, res) => { void reportAutoTesting.handle(req, res, 'compare'); });
+app.post('/api/admin/auto-testing/report/runs/:runId/live-ticket', (req, res) => { void reportAutoTesting.handle(req, res, 'ticket'); });
+app.post('/api/admin/auto-testing/report/runs/:runId/cancel', (req, res) => { void reportAutoTesting.handle(req, res, 'cancel'); });
+app.get('/api/admin/auto-testing/trainer/sources', (req, res) => { void trainerAutoTesting.handle(req, res, 'sources'); });
+app.post('/api/admin/auto-testing/trainer/runs', (req, res) => { void trainerAutoTesting.handle(req, res, 'start'); });
+app.get('/api/admin/auto-testing/trainer/runs', (req, res) => { void trainerAutoTesting.handle(req, res, 'history'); });
+app.get('/api/admin/auto-testing/trainer/runs/:runId', (req, res) => { void trainerAutoTesting.handle(req, res, 'get'); });
+app.get('/api/admin/auto-testing/trainer/runs/:runId/compare', (req, res) => { void trainerAutoTesting.handle(req, res, 'compare'); });
+app.post('/api/admin/auto-testing/trainer/runs/:runId/live-ticket', (req, res) => { void trainerAutoTesting.handle(req, res, 'ticket'); });
+app.post('/api/admin/auto-testing/trainer/runs/:runId/cancel', (req, res) => { void trainerAutoTesting.handle(req, res, 'cancel'); });
+app.get('/api/admin/auto-testing/trainer/runs/:runId/audio/:caseId', (req, res) => { void trainerAutoTesting.handle(req, res, 'audio'); });
+
+app.get('/api/admin/auto-testing/catalog', (req, res) => {
+  void handleAutoTestingCatalog(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.post('/api/admin/auto-testing/call-plan/runs', (req, res) => {
+  void handleStartCallPlanAutoTest(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/auto-testing/call-plan/runs', (req, res) => {
+  void handleListRealtimeRegressions(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/auto-testing/call-plan/runs/:runId', (req, res) => {
+  void handleGetRealtimeRegression(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/auto-testing/call-plan/runs/:runId/compare', (req, res) => {
+  void handleCompareRealtimeRegressions(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.post('/api/admin/auto-testing/call-plan/runs/:runId/live-ticket', (req, res) => {
+  void handleAutoTestingLiveTicket(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.post('/api/admin/auto-testing/call-plan/runs/:runId/cancel', (req, res) => {
+  void handleCancelRealtimeRegression(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/auto-testing/call-plan/runs/:runId/audio/:caseId', (req, res) => {
+  void handleRegressionAudio(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+
+// Legacy URLs/reports remain readable; new UI starts the production-call target.
+app.post('/api/admin/realtime-test/regressions', (req, res) => {
+  void handleStartRealtimeRegression(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/realtime-test/regressions', (req, res) => {
+  void handleListRealtimeRegressions(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/realtime-test/regressions/:runId/compare', (req, res) => {
+  void handleCompareRealtimeRegressions(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/realtime-test/regressions/:runId', (req, res) => {
+  void handleGetRealtimeRegression(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.post('/api/admin/realtime-test/regressions/:runId/cancel', (req, res) => {
+  void handleCancelRealtimeRegression(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.get('/api/admin/realtime-test/regressions/:runId/audio/:caseId', (req, res) => {
+  void handleRegressionAudio(req, res).catch((error) => res.status(500).json({ error: String(error) }));
+});
+app.post('/api/admin/realtime-test/calls', (req, res) => {
+  if (req.body?.provider === 'comet' || req.body?.provider === 'openai') {
+    handleStartCometRealtimeTest(req, res).catch((error) => {
+      reportError(error, { task: 'Start GPT Realtime test call error' });
+      res.status(500).json({ error: 'Не удалось запустить гипотезу 2.' });
+    });
+    return;
+  }
+  handleStartYandexRealtimeTest(req, res).catch((error) => {
+    reportError(error, { task: 'Start Yandex Realtime test call error' });
+    res.status(500).json({ error: 'Не удалось запустить тестовый звонок.' });
+  });
+});
+
+app.get('/api/admin/realtime-test/calls/:callId', (req, res) => {
+  if (handleGetCometRealtimeTest(req, res)) return;
+  handleGetYandexRealtimeTest(req, res);
+});
+
 app.post('/api/imports', (req, res) => {
   handleCreateImport(req, res).catch((error) => {
-    console.error('Create import error:', error);
+    reportError(error, { task: 'Create import error' });
     res.status(500).json({ error: 'Не удалось создать импорт.' });
   });
 });
 
 app.get('/api/imports/:id', (req, res) => {
   handleGetImport(req, res).catch((error) => {
-    console.error('Get import error:', error);
+    reportError(error, { task: 'Get import error' });
     res.status(500).json({ error: 'Не удалось загрузить импорт.' });
   });
 });
 
 app.patch('/api/imports/:id', (req, res) => {
   handleUpdateImport(req, res).catch((error) => {
-    console.error('Update import error:', error);
+    reportError(error, { task: 'Update import error' });
     res.status(500).json({ error: 'Не удалось обновить импорт.' });
   });
 });
 
 app.delete('/api/imports/:id', (req, res) => {
   handleDeleteImport(req, res).catch((error) => {
-    console.error('Delete import error:', error);
+    reportError(error, { task: 'Delete import error' });
     res.status(500).json({ error: 'Не удалось удалить импорт.' });
   });
 });
 
 app.post('/api/imports/:id/run', (req, res) => {
   handleRunImport(req, res).catch((error) => {
-    console.error('Run import error:', error);
+    reportError(error, { task: 'Run import error' });
     res.status(500).json({ error: 'Не удалось запустить импорт.' });
   });
 });
 
 app.post('/api/imports/:id/cancel', (req, res) => {
   handleCancelImport(req, res).catch((error) => {
-    console.error('Cancel import error:', error);
+    reportError(error, { task: 'Cancel import error' });
     res.status(500).json({ error: 'Не удалось остановить загрузку.' });
   });
 });
 
 app.get('/api/admin/rbac/meta', (req, res) => {
   handleRbacMeta(req, res).catch((error) => {
-    console.error('RBAC meta error:', error);
+    reportError(error, { task: 'RBAC meta error' });
     res.status(500).json({ error: 'Не удалось загрузить RBAC-метаданные.' });
   });
 });
 
 app.get('/api/admin/holdings', (req, res) => {
   handleListHoldings(req, res).catch((error) => {
-    console.error('List holdings error:', error);
+    reportError(error, { task: 'List holdings error' });
     res.status(500).json({ error: 'Не удалось загрузить компании.' });
   });
 });
 
 app.get('/api/admin/holdings/:holdingId/recommendations', (req, res) => {
   handleHoldingRecommendations(req, res).catch((error) => {
-    console.error('Holding recommendations error:', error);
+    reportError(error, { task: 'Holding recommendations error' });
     res.status(500).json({ error: 'Не удалось рассчитать рекомендации компании.' });
   });
 });
 
 app.get('/api/admin/cities', (req, res) => {
   handleListCities(req, res).catch((error) => {
-    console.error('List cities route error:', error);
+    reportError(error, { task: 'List cities route error' });
     res.status(500).json({ error: 'Не удалось загрузить города.' });
   });
 });
 
 app.post('/api/admin/cities', (req, res) => {
   handleCreateCity(req, res).catch((error) => {
-    console.error('Create city route error:', error);
+    reportError(error, { task: 'Create city route error' });
     res.status(500).json({ error: 'Не удалось добавить город.' });
   });
 });
 
 app.patch('/api/admin/cities', (req, res) => {
   handleUpdateCity(req, res).catch((error) => {
-    console.error('Update city route error:', error);
+    reportError(error, { task: 'Update city route error' });
     res.status(500).json({ error: 'Не удалось переименовать город.' });
   });
 });
 
 app.post('/api/admin/holdings', (req, res) => {
   handleCreateHolding(req, res).catch((error) => {
-    console.error('Create holding route error:', error);
+    reportError(error, { task: 'Create holding route error' });
     res.status(500).json({ error: 'Не удалось создать компанию.' });
   });
 });
 
 app.patch('/api/admin/holdings/:holdingId', (req, res) => {
   handleUpdateHolding(req, res).catch((error) => {
-    console.error('Update holding route error:', error);
+    reportError(error, { task: 'Update holding route error' });
     res.status(500).json({ error: 'Не удалось обновить компанию.' });
   });
 });
 
 app.delete('/api/admin/holdings/:holdingId', (req, res) => {
   handleDeleteHolding(req, res).catch((error) => {
-    console.error('Delete holding route error:', error);
+    reportError(error, { task: 'Delete holding route error' });
     res.status(500).json({ error: 'Не удалось удалить компанию.' });
   });
 });
 
 app.post('/api/admin/holdings/:holdingId/restore', (req, res) => {
   handleRestoreHolding(req, res).catch((error) => {
-    console.error('Restore holding route error:', error);
+    reportError(error, { task: 'Restore holding route error' });
     res.status(500).json({ error: 'Не удалось восстановить компанию.' });
   });
 });
 
 app.get('/api/admin/dealerships', (req, res) => {
   handleListDealerships(req, res).catch((error) => {
-    console.error('List dealerships error:', error);
+    reportError(error, { task: 'List dealerships error' });
     res.status(500).json({ error: 'Не удалось загрузить точки.' });
   });
 });
 
 app.get('/api/admin/dealerships/:dealershipId/recommendations', (req, res) => {
   handleDealershipRecommendations(req, res).catch((error) => {
-    console.error('Dealership recommendations error:', error);
+    reportError(error, { task: 'Dealership recommendations error' });
     res.status(500).json({ error: 'Не удалось рассчитать рекомендации точки.' });
   });
 });
 
 app.post('/api/admin/dealerships', (req, res) => {
   handleCreateDealership(req, res).catch((error) => {
-    console.error('Create dealership route error:', error);
+    reportError(error, { task: 'Create dealership route error' });
     res.status(500).json({ error: 'Не удалось создать точку.' });
   });
 });
 
 app.patch('/api/admin/dealerships/:dealershipId', (req, res) => {
   handleUpdateDealership(req, res).catch((error) => {
-    console.error('Update dealership route error:', error);
+    reportError(error, { task: 'Update dealership route error' });
     res.status(500).json({ error: 'Не удалось обновить точку.' });
   });
 });
 
 app.delete('/api/admin/dealerships/:dealershipId', (req, res) => {
   handleDeleteDealership(req, res).catch((error) => {
-    console.error('Delete dealership route error:', error);
+    reportError(error, { task: 'Delete dealership route error' });
     res.status(500).json({ error: 'Не удалось удалить точку.' });
   });
 });
 
 app.post('/api/admin/dealerships/:dealershipId/restore', (req, res) => {
   handleRestoreDealership(req, res).catch((error) => {
-    console.error('Restore dealership route error:', error);
+    reportError(error, { task: 'Restore dealership route error' });
     res.status(500).json({ error: 'Не удалось восстановить точку.' });
   });
 });
 
 app.get('/api/admin/dealership-directions', (req, res) => {
   handleListDealershipDirections(req, res).catch((error) => {
-    console.error('List dealership directions route error:', error);
+    reportError(error, { task: 'List dealership directions route error' });
     res.status(500).json({ error: 'Не удалось загрузить направления точек.' });
   });
 });
 
 app.post('/api/admin/dealership-directions', (req, res) => {
   handleCreateDealershipDirection(req, res).catch((error) => {
-    console.error('Create dealership direction route error:', error);
+    reportError(error, { task: 'Create dealership direction route error' });
     res.status(500).json({ error: 'Не удалось создать направление точки.' });
   });
 });
 
 app.patch('/api/admin/dealership-directions/:directionId', (req, res) => {
   handleUpdateDealershipDirection(req, res).catch((error) => {
-    console.error('Update dealership direction route error:', error);
+    reportError(error, { task: 'Update dealership direction route error' });
     res.status(500).json({ error: 'Не удалось обновить направление точки.' });
   });
 });
 
 app.delete('/api/admin/dealership-directions/:directionId', (req, res) => {
   handleDeleteDealershipDirection(req, res).catch((error) => {
-    console.error('Delete dealership direction route error:', error);
+    reportError(error, { task: 'Delete dealership direction route error' });
     res.status(500).json({ error: 'Не удалось удалить направление точки.' });
   });
 });
 
 app.get('/api/admin/phone-number-types', (req, res) => {
   handleListPhoneNumberTypes(req, res).catch((error) => {
-    console.error('List phone number types route error:', error);
+    reportError(error, { task: 'List phone number types route error' });
     res.status(500).json({ error: 'Не удалось загрузить типы номеров.' });
   });
 });
 
 app.post('/api/admin/phone-number-types', (req, res) => {
   handleCreatePhoneNumberType(req, res).catch((error) => {
-    console.error('Create phone number type route error:', error);
+    reportError(error, { task: 'Create phone number type route error' });
     res.status(500).json({ error: 'Не удалось создать тип номера.' });
   });
 });
 
 app.patch('/api/admin/phone-number-types/:typeId', (req, res) => {
   handleUpdatePhoneNumberType(req, res).catch((error) => {
-    console.error('Update phone number type route error:', error);
+    reportError(error, { task: 'Update phone number type route error' });
     res.status(500).json({ error: 'Не удалось обновить тип номера.' });
   });
 });
 
 app.delete('/api/admin/phone-number-types/:typeId', (req, res) => {
   handleDeletePhoneNumberType(req, res).catch((error) => {
-    console.error('Delete phone number type route error:', error);
+    reportError(error, { task: 'Delete phone number type route error' });
     res.status(500).json({ error: 'Не удалось удалить тип номера.' });
   });
 });
 
 app.get('/api/admin/dealerships/:dealershipId/phone-numbers', (req, res) => {
   handleListDealershipPhoneNumbers(req, res).catch((error) => {
-    console.error('List dealership phone numbers route error:', error);
+    reportError(error, { task: 'List dealership phone numbers route error' });
     res.status(500).json({ error: 'Не удалось загрузить номера телефонов.' });
   });
 });
 
 app.post('/api/admin/dealerships/:dealershipId/phone-numbers', (req, res) => {
   handleCreateDealershipPhoneNumber(req, res).catch((error) => {
-    console.error('Create dealership phone number route error:', error);
+    reportError(error, { task: 'Create dealership phone number route error' });
     res.status(500).json({ error: 'Не удалось добавить номер телефона.' });
   });
 });
 
 app.patch('/api/admin/dealership-phone-numbers/:phoneNumberId', (req, res) => {
   handleUpdateDealershipPhoneNumber(req, res).catch((error) => {
-    console.error('Update dealership phone number route error:', error);
+    reportError(error, { task: 'Update dealership phone number route error' });
     res.status(500).json({ error: 'Не удалось обновить номер телефона.' });
   });
 });
 
 app.delete('/api/admin/dealership-phone-numbers/:phoneNumberId', (req, res) => {
   handleDeleteDealershipPhoneNumber(req, res).catch((error) => {
-    console.error('Delete dealership phone number route error:', error);
+    reportError(error, { task: 'Delete dealership phone number route error' });
     res.status(500).json({ error: 'Не удалось удалить номер телефона.' });
   });
 });
 
 app.post('/api/admin/organization/sync-mock', (req, res) => {
   handleSyncMockOrganization(req, res).catch((error) => {
-    console.error('Sync mock organization route error:', error);
+    reportError(error, { task: 'Sync mock organization route error' });
     res.status(500).json({ error: 'Не удалось синхронизировать оргструктуру.' });
   });
 });
 
+const employeeImport = createEmployeeImportHandlers();
+app.post('/api/admin/employees/import/preview', employeeImport.preview);
+app.post('/api/admin/employees/import', employeeImport.commit);
+
 app.get('/api/admin/users', (req, res) => {
   handleListUsers(req, res).catch((error) => {
-    console.error('List users error:', error);
+    reportError(error, { task: 'List users error' });
     res.status(500).json({ error: 'Не удалось загрузить пользователей.' });
   });
 });
 
 app.get('/api/admin/users/:accountId/recommendations', (req, res) => {
   handleUserRecommendations(req, res).catch((error) => {
-    console.error('User recommendations error:', error);
+    reportError(error, { task: 'User recommendations error' });
     res.status(500).json({ error: 'Не удалось рассчитать рекомендации пользователя.' });
   });
 });
 
 app.post('/api/admin/users', (req, res) => {
   handleCreateUser(req, res).catch((error) => {
-    console.error('Create user route error:', error);
+    reportError(error, { task: 'Create user route error' });
     res.status(500).json({ error: 'Не удалось создать пользователя.' });
   });
 });
 
 app.patch('/api/admin/users/:accountId', (req, res) => {
   handleUpdateUser(req, res).catch((error) => {
-    console.error('Update user route error:', error);
+    reportError(error, { task: 'Update user route error' });
     res.status(500).json({ error: 'Не удалось обновить пользователя.' });
   });
 });
 
 app.post('/api/admin/me/password', (req, res) => {
   handleChangeOwnPassword(req, res).catch((error) => {
-    console.error('Change own password route error:', error);
+    reportError(error, { task: 'Change own password route error' });
     res.status(500).json({ error: 'Не удалось изменить пароль.' });
   });
 });
 
 app.post('/api/admin/users/:accountId/password', (req, res) => {
   handleChangeUserPassword(req, res).catch((error) => {
-    console.error('Change user password route error:', error);
+    reportError(error, { task: 'Change user password route error' });
     res.status(500).json({ error: 'Не удалось изменить пароль пользователя.' });
   });
 });
 
 app.delete('/api/admin/users/:accountId', (req, res) => {
   handleDeleteUser(req, res).catch((error) => {
-    console.error('Delete user route error:', error);
+    reportError(error, { task: 'Delete user route error' });
     res.status(500).json({ error: 'Не удалось удалить пользователя.' });
   });
 });
 
 app.get('/api/admin/users/:accountId/phone-numbers', (req, res) => {
   handleListUserPhoneNumbers(req, res).catch((error) => {
-    console.error('List user phone numbers route error:', error);
+    reportError(error, { task: 'List user phone numbers route error' });
     res.status(500).json({ error: 'Не удалось загрузить номера телефонов.' });
   });
 });
 
 app.post('/api/admin/users/:accountId/phone-numbers', (req, res) => {
   handleCreateUserPhoneNumber(req, res).catch((error) => {
-    console.error('Create user phone number route error:', error);
+    reportError(error, { task: 'Create user phone number route error' });
     res.status(500).json({ error: 'Не удалось добавить номер телефона.' });
   });
 });
 
 app.patch('/api/admin/user-phone-numbers/:phoneNumberId', (req, res) => {
   handleUpdateUserPhoneNumber(req, res).catch((error) => {
-    console.error('Update user phone number route error:', error);
+    reportError(error, { task: 'Update user phone number route error' });
     res.status(500).json({ error: 'Не удалось обновить номер телефона.' });
   });
 });
 
 app.delete('/api/admin/user-phone-numbers/:phoneNumberId', (req, res) => {
   handleDeleteUserPhoneNumber(req, res).catch((error) => {
-    console.error('Delete user phone number route error:', error);
+    reportError(error, { task: 'Delete user phone number route error' });
     res.status(500).json({ error: 'Не удалось удалить номер телефона.' });
   });
 });
 
 app.get('/api/admin/permission-templates', (req, res) => {
   handleListPermissionTemplates(req, res).catch((error) => {
-    console.error('List permission templates error:', error);
+    reportError(error, { task: 'List permission templates error' });
     res.status(500).json({ error: 'Не удалось загрузить шаблоны прав.' });
   });
 });
 
 app.post('/api/admin/permission-templates', (req, res) => {
   handleCreatePermissionTemplate(req, res).catch((error) => {
-    console.error('Create permission template error:', error);
+    reportError(error, { task: 'Create permission template error' });
     res.status(500).json({ error: 'Не удалось создать шаблон прав.' });
   });
 });
 
 app.patch('/api/admin/permission-templates/:templateId', (req, res) => {
   handleUpdatePermissionTemplate(req, res).catch((error) => {
-    console.error('Update permission template error:', error);
+    reportError(error, { task: 'Update permission template error' });
     res.status(500).json({ error: 'Не удалось обновить шаблон прав.' });
   });
 });
 
 app.delete('/api/admin/permission-templates/:templateId', (req, res) => {
   handleDeletePermissionTemplate(req, res).catch((error) => {
-    console.error('Delete permission template error:', error);
+    reportError(error, { task: 'Delete permission template error' });
     res.status(500).json({ error: 'Не удалось удалить шаблон прав.' });
   });
 });
@@ -5323,7 +5619,7 @@ app.get('/api/admin/training-sessions/:sessionId', async (req, res) => {
       steps,
     });
   } catch (error) {
-    console.error('Get training session error:', error);
+    reportError(error, { task: 'Get training session error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -5428,7 +5724,7 @@ app.get('/api/admin/attempts/:attemptId', async (req, res) => {
       steps,
     });
   } catch (error) {
-    console.error('Get attempt details error:', error);
+    reportError(error, { task: 'Get attempt details error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -5647,7 +5943,7 @@ app.get('/api/admin/attempts', async (req, res) => {
       totalPages: Math.ceil(total / limit),
     });
   } catch (error) {
-    console.error('Get attempts error:', error);
+    reportError(error, { task: 'Get attempts error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -5863,7 +6159,7 @@ app.get('/api/admin/summary', async (req, res) => {
     teamSummaryCache = { data: payload, expiresAt: now + ANALYTICS_TTL_MS };
     res.json(payload);
   } catch (error) {
-    console.error('Get summary error:', error);
+    reportError(error, { task: 'Get summary error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6162,7 +6458,7 @@ app.get('/api/admin/dashboard/overview', async (req, res) => {
       riskLabel: dealershipRatings.lowDealerships[0]?.name ?? topWeakness?.weakness ?? null,
     });
   } catch (error) {
-    console.error('dashboard/overview error:', error);
+    reportError(error, { task: 'dashboard/overview error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6235,7 +6531,7 @@ app.get('/api/admin/voice-dashboard', async (_req, res) => {
     voiceDashboardCache = { data: payload, expiresAt: now + ANALYTICS_TTL_MS };
     res.json(payload);
   } catch (error) {
-    console.error('Get voice-dashboard error:', error);
+    reportError(error, { task: 'Get voice-dashboard error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6315,7 +6611,7 @@ app.get('/api/admin/expenses', async (req, res) => {
       billingUrl: 'https://platform.openai.com/account/billing',
     });
   } catch (error) {
-    console.error('Get expenses error:', error);
+    reportError(error, { task: 'Get expenses error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6349,7 +6645,7 @@ app.get('/api/admin/managers', async (req, res) => {
       })),
     });
   } catch (error) {
-    console.error('Get managers error:', error);
+    reportError(error, { task: 'Get managers error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6400,7 +6696,7 @@ app.get('/api/admin/managers/:managerId/attempts', async (req, res) => {
       })),
     });
   } catch (error) {
-    console.error('Get manager attempts error:', error);
+    reportError(error, { task: 'Get manager attempts error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6433,7 +6729,7 @@ app.get('/api/admin/test-numbers', (_req, res) => {
     const numbers = getTestNumbers();
     res.json({ numbers });
   } catch (err) {
-    console.error('test-numbers error:', err);
+    reportError(err, { task: 'test-numbers error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -6451,6 +6747,14 @@ app.post('/api/admin/start-voice-call', async (req, res) => {
         error: 'Укажите номер (to) или задайте VOX_TEST_TO / VOX_TEST_NUMBERS в .env.',
       });
     }
+    const manager = await resolveTrainerManager(req);
+    if (manager) await assertDealershipModule(manager.dealershipId, 'calls');
+    else {
+      for (const membership of req.authAccount!.memberships) {
+        if (membership.holdingId) await assertCompanyModule(membership.holdingId, 'calls');
+        else await assertDealershipModule(membership.dealershipId, 'calls');
+      }
+    }
     const scenario = (body.scenario === 'realtime' || body.scenario === 'realtime_pure' || body.scenario === 'dialog') ? body.scenario : 'realtime_pure';
     const result = await startVoiceCall(to, { scenario });
     if ('error' in result) {
@@ -6461,7 +6765,6 @@ app.post('/api/admin/start-voice-call', async (req, res) => {
       setVoxSessionId(result.callId, result.callSessionHistoryId);
     }
     const toNormalized = '+' + String(to).replace(/\D/g, '');
-    const manager = await resolveTrainerManager(req);
     try {
       await prisma.voiceCallSession.create({
         data: {
@@ -6477,90 +6780,23 @@ app.post('/api/admin/start-voice-call', async (req, res) => {
     } catch (e) {
       console.warn('[voice] VoiceCallSession create (may already exist):', e instanceof Error ? e.message : e);
     }
+    recordCallEvent(result.callId, 'call_attempted', {}, new Date(result.startedAt));
     res.json({ callId: result.callId, startedAt: result.startedAt, to, scenario: result.scenario });
   } catch (err) {
-    console.error('start-voice-call error:', err);
+    if (err instanceof BillingAccessError) return res.status(403).json({ error: err.message });
+    reportError(err, { task: 'start-voice-call error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.get('/api/public/demo-call/config', (req, res) => {
   handleGetPublicDemoCallConfiguration(req, res).catch((error) => {
-    console.error('Public demo call configuration error:', error);
+    reportError(error, { task: 'Public demo call configuration error' });
     res.status(503).json({ error: 'Демо-стенд временно не настроен.' });
   });
 });
 
-app.post('/api/public/demo-call/start', async (req, res) => {
-  try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const toRaw = body.to != null ? String(body.to).trim() : '';
-    if (!toRaw) {
-      return res.status(400).json({ error: 'Введите номер телефона.' });
-    }
-    const scenario = body.scenario === 'dialog' || body.scenario === 'realtime'
-      ? body.scenario
-      : 'realtime_pure';
-    const toNormalized = normalizeCallPhone(toRaw);
-    const demoRuntime = await resolveDemoCallRuntime(body.client, toNormalized);
-    const demoClientId = demoRuntime.voice.id;
-    const demoElevenLabsVoiceId = demoRuntime.voice.elevenLabsVoiceId;
-    const demoPrompt = demoRuntime.prompt;
-    const result = await startVoiceCall(toNormalized, {
-      scenario,
-      instructions: demoPrompt,
-      elevenLabsVoiceId: demoElevenLabsVoiceId,
-    });
-    if ('error' in result) {
-      return res.status(400).json({ error: result.error });
-    }
-    addCall(result.callId, toRaw);
-    if (result.callSessionHistoryId) {
-      setVoxSessionId(result.callId, result.callSessionHistoryId);
-    }
-    // nginx.prod.conf overwrites X-Real-IP with $remote_addr, so prefer it over a client-supplied X-Forwarded-For chain.
-    const realIp = String(req.headers['x-real-ip'] || '').trim();
-    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',').at(-1)?.trim();
-    const ipAddress = (realIp || forwardedFor || req.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 64) || null;
-    try {
-      await prisma.voiceCallSession.create({
-        data: {
-          callId: result.callId,
-          to: toNormalized,
-          scenario: result.scenario ?? 'realtime_pure',
-          source: 'demo',
-          ipAddress,
-          caseContextJson: JSON.stringify({
-            kind: 'fixed_demo_call',
-            demoClientId,
-            elevenLabsVoiceId: demoElevenLabsVoiceId,
-            demoVoiceUpdatedAt: demoRuntime.voice.updatedAt,
-            demoProfileId: demoRuntime.profile.id,
-            demoProfileUpdatedAt: demoRuntime.profile.updatedAt,
-            demoScriptId: demoRuntime.script.id,
-            demoScriptUpdatedAt: demoRuntime.script.updatedAt,
-            prompt: demoPrompt,
-            criteria: demoRuntime.criteria,
-          }),
-          startedAt: new Date(result.startedAt),
-        },
-      });
-    } catch (e) {
-      console.warn('[demo-call] VoiceCallSession create (may already exist):', e instanceof Error ? e.message : e);
-    }
-    notifyBitrix24AboutDemoCall({ callId: result.callId, phone: toNormalized });
-    res.json({
-      callId: result.callId,
-      startedAt: result.startedAt,
-      to: toNormalized,
-      client: demoClientId,
-      scenario: result.scenario,
-    });
-  } catch (err) {
-    console.error('public demo-call/start error:', err);
-    res.status(500).json({ error: 'Не удалось запустить звонок.' });
-  }
-});
+app.post('/api/public/demo-call/start', createDemoCallStartHandler({ notify: notifyBitrix24AboutDemoCall }));
 
 /** Пример отчёта на странице /demo-call: полная оценка стенограммы (evaluatorV2 + LLM-сводка и улучшения ответов). */
 app.post('/api/public/demo-call/evaluate-example', async (req, res) => {
@@ -6584,7 +6820,7 @@ app.post('/api/public/demo-call/evaluate-example', async (req, res) => {
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Не удалось оценить пример.';
-    console.error('public demo-call/evaluate-example error:', err);
+    reportError(err, { task: 'public demo-call/evaluate-example error' });
     res.status(500).json({ error: message });
   }
 });
@@ -6633,7 +6869,7 @@ app.get('/api/public/demo-call/:callId', async (req, res) => {
         : null,
     });
   } catch (err) {
-    console.error('public demo-call/:callId error:', err);
+    reportError(err, { task: 'public demo-call/:callId error' });
     res.status(500).json({ error: 'Не удалось получить статус звонка.' });
   }
 });
@@ -6644,11 +6880,10 @@ app.get('/api/admin/internal-analytics/activity', async (req, res) => {
       (membership) => membership.role === 'platform_superadmin',
     );
     if (!isPlatformSuperadmin) return res.status(403).json({ error: 'Доступно только суперадминистратору.' });
-    const requestedPeriod = Number.parseInt(String(req.query.period || '30'), 10);
-    const period = requestedPeriod === 7 || requestedPeriod === 90 ? requestedPeriod : 30;
-    return res.json(await getInternalActivityAnalytics(period));
+    return res.json(await getInternalActivityAnalytics(parseActivityScope(req.query)));
   } catch (error) {
-    console.error('internal-analytics/activity error:', error);
+    if (error instanceof ActivityInputError) return res.status(error.status).json({ error: error.message });
+    reportError(error, { task: 'internal-analytics/activity error' });
     return res.status(500).json({ error: 'Не удалось загрузить аналитику активности.' });
   }
 });
@@ -6673,7 +6908,7 @@ app.get('/api/admin/internal-analytics/support', async (req, res) => {
     }
     return res.json(await getSupportAnalytics(dateFrom, dateTo));
   } catch (error) {
-    console.error('internal-analytics/support error:', error);
+    reportError(error, { task: 'internal-analytics/support error' });
     return res.status(500).json({ error: 'Не удалось загрузить аналитику поддержки.' });
   }
 });
@@ -6698,7 +6933,7 @@ app.get('/api/admin/internal-analytics/economics', async (req, res) => {
     }
     return res.json(await getEconomicsAnalytics(dateFrom, dateTo));
   } catch (error) {
-    console.error('internal-analytics/economics error:', error);
+    reportError(error, { task: 'internal-analytics/economics error' });
     return res.status(500).json({ error: 'Не удалось загрузить экономику.' });
   }
 });
@@ -6715,7 +6950,7 @@ app.post('/api/admin/internal-analytics/economics/sync', async (req, res) => {
     ]);
     return res.json({ ...providers, tariffs });
   } catch (error) {
-    console.error('internal-analytics/economics/sync error:', error);
+    reportError(error, { task: 'internal-analytics/economics/sync error' });
     return res.status(500).json({ error: 'Не удалось синхронизировать расходы.' });
   }
 });
@@ -6728,7 +6963,7 @@ app.post('/api/admin/internal-analytics/economics/balances/refresh', async (req,
     if (!isPlatformSuperadmin) return res.status(403).json({ error: 'Доступно только суперадминистратору.' });
     return res.json(await refreshProviderBalances());
   } catch (error) {
-    console.error('internal-analytics/economics/balances/refresh error:', error);
+    reportError(error, { task: 'internal-analytics/economics/balances/refresh error' });
     return res.status(500).json({ error: 'Не удалось обновить балансы.' });
   }
 });
@@ -6746,7 +6981,7 @@ app.post('/api/admin/internal-analytics/economics/technical-expenses', async (re
     const expense = await prisma.monthlyTechnicalExpense.create({ data: { name, amountRub } });
     return res.status(201).json(expense);
   } catch (error) {
-    console.error('internal-analytics/economics/technical-expenses create error:', error);
+    reportError(error, { task: 'internal-analytics/economics/technical-expenses create error' });
     return res.status(500).json({ error: 'Не удалось добавить расход.' });
   }
 });
@@ -6760,7 +6995,7 @@ app.delete('/api/admin/internal-analytics/economics/technical-expenses/:id', asy
     await prisma.monthlyTechnicalExpense.update({ where: { id: req.params.id }, data: { isActive: false } });
     return res.json({ ok: true });
   } catch (error) {
-    console.error('internal-analytics/economics/technical-expenses delete error:', error);
+    reportError(error, { task: 'internal-analytics/economics/technical-expenses delete error' });
     return res.status(500).json({ error: 'Не удалось удалить расход.' });
   }
 });
@@ -6775,7 +7010,7 @@ app.post('/api/admin/internal-analytics/economics/forecast', async (req, res) =>
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Не удалось рассчитать прогноз.';
     const isValidationError = /должно быть от/.test(message);
-    console.error('internal-analytics/economics/forecast error:', error);
+    reportError(error, { task: 'internal-analytics/economics/forecast error' });
     return res.status(isValidationError ? 400 : 500).json({ error: message });
   }
 });
@@ -6791,7 +7026,7 @@ app.post('/api/admin/internal-analytics/economics/proxyapi-import', async (req, 
     if (Buffer.byteLength(ndjson, 'utf8') > 20 * 1024 * 1024) return res.status(413).json({ error: 'Файл больше 20 МБ.' });
     return res.json(await importProxyApiLogs(ndjson));
   } catch (error) {
-    console.error('internal-analytics/economics/proxyapi-import error:', error);
+    reportError(error, { task: 'internal-analytics/economics/proxyapi-import error' });
     return res.status(500).json({ error: 'Не удалось импортировать логи ProxyAPI.' });
   }
 });
@@ -6804,6 +7039,8 @@ app.get('/api/admin/internal-analytics/demo', async (req, res) => {
     if (!isPlatformSuperadmin) return res.status(403).json({ error: 'Доступно только суперадминистратору.' });
 
     const query = String(req.query.q || '').trim().slice(0, 100);
+    const numericId = parseDemoCallNumericId(query);
+    const callsQuery = String(req.query.callsQuery || '').trim().slice(0, 200);
     const finiteNumber = (value: unknown, min: number, max: number) => {
       if (value == null || value === '') return undefined;
       const parsed = Number(value);
@@ -6824,6 +7061,7 @@ app.get('/api/admin/internal-analytics/demo', async (req, res) => {
       where: {
         source: 'demo',
         ...(query ? { OR: [
+          ...(numericId === null ? [] : [{ id: numericId }]),
           { to: { contains: query } },
           { ipAddress: { contains: query } },
           { callId: { contains: query } },
@@ -6891,6 +7129,20 @@ app.get('/api/admin/internal-analytics/demo', async (req, res) => {
       }
     }
 
+    const matchingCalls = filterDemoCalls(sessions.map((session) => ({
+      id: session.id,
+      callId: session.callId,
+      phone: session.to,
+      ivrDetected: session.ivrDetected,
+      ivrPath: parseStoredIvrPath(session.ivrPathJson),
+      ipAddress: session.ipAddress,
+      startedAt: session.startedAt.toISOString(),
+      outcome: session.failureReason ? 'error' : (session.outcome || (session.endedAt ? 'completed' : 'processing')),
+      durationSec: session.durationSec,
+      totalScore: session.totalScore,
+      error: session.failureReason,
+    })), callsQuery);
+
     res.json({
       summary: {
         totalCalls: sessions.length,
@@ -6921,22 +7173,11 @@ app.get('/api/admin/internal-analytics/demo', async (req, res) => {
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-30)
         .map(([date, value]) => ({ date, calls: value.calls, answered: value.answered, avgScore: average(value.scores) })),
-      recentCalls: sessions.slice(0, 100).map((session) => ({
-        id: session.id,
-        callId: session.callId,
-        phone: session.to,
-        ivrDetected: session.ivrDetected,
-        ivrPath: parseStoredIvrPath(session.ivrPathJson),
-        ipAddress: session.ipAddress,
-        startedAt: session.startedAt.toISOString(),
-        outcome: session.failureReason ? 'error' : (session.outcome || (session.endedAt ? 'completed' : 'processing')),
-        durationSec: session.durationSec,
-        totalScore: session.totalScore,
-        error: session.failureReason,
-      })),
+      recentCallsTotal: matchingCalls.length,
+      recentCalls: matchingCalls.slice(0, 100),
     });
   } catch (error) {
-    console.error('internal demo analytics error:', error);
+    reportError(error, { task: 'internal demo analytics error' });
     res.status(500).json({ error: 'Не удалось загрузить внутреннюю аналитику.' });
   }
 });
@@ -7007,7 +7248,7 @@ app.get('/api/admin/super-admin/dealership-schedules', async (_req, res) => {
     }));
     res.json({ schedules });
   } catch (err) {
-    console.error('super-admin/dealership-schedules error:', err);
+    reportError(err, { task: 'super-admin/dealership-schedules error' });
     res.json({ schedules: [] });
   }
 });
@@ -7022,7 +7263,7 @@ app.get('/api/admin/super-admin/call-orchestrator-config', async (_req, res) => 
       sourceMode: process.env.CALL_SOURCE_MODE || 'mock',
     });
   } catch (err) {
-    console.error('super-admin/call-orchestrator-config error:', err);
+    reportError(err, { task: 'super-admin/call-orchestrator-config error' });
     res.json({
       callSource: { mode: 'mock', targetsAvailable: 0, usingMockFallback: true },
       autoDailyEnabled: false,
@@ -7153,6 +7394,10 @@ function safeVoxPayloadPreview(value: unknown, maxLen = 4000): string {
   }
 }
 
+app.post('/webhooks/vox-yandex-realtime-test', handleYandexRealtimeTestWebhook);
+app.use('/pipecat', createPipecatPublicRouter());
+app.post('/webhooks/vox-comet-realtime-test', handleCometRealtimeTestWebhook);
+
 app.use('/webhooks/vox', (req, _res, next) => {
   const body = req.body && typeof req.body === 'object' ? req.body : null;
   const requestId = `vox_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -7203,12 +7448,21 @@ app.post('/webhooks/vox/classify-live-speaker', async (req, res) => {
   // Most real greetings and IVR phrases are deterministic. Reply before the
   // database and model round-trips so Voximplant can open (or keep closed) the
   // audio channel before ElevenLabs starts speaking.
-  const localDecision = classifyLiveSpeakerLocally(candidateText);
+  const classificationTranscript = (Array.isArray(payload.transcript) ? payload.transcript : [])
+    .slice(-6)
+    .flatMap((raw): LiveSpeakerTranscriptTurn[] => {
+      if (!raw || typeof raw !== 'object') return [];
+      const turn = raw as Record<string, unknown>;
+      if ((turn.role !== 'manager' && turn.role !== 'client') || typeof turn.text !== 'string') return [];
+      return [{ role: turn.role, text: turn.text.slice(0, 1200) }];
+    });
+  const localDecision = classifyLiveSpeakerLocally(candidateText, classificationTranscript);
   if (localDecision) {
     res.status(200).json({
       speaker_type: localDecision.speakerType,
       confidence: localDecision.confidence,
       reason: localDecision.reason,
+      end_call: localDecision.endCall === true,
       turn_id: turnId,
     });
     return;
@@ -7257,6 +7511,7 @@ app.post('/webhooks/vox/classify-live-speaker', async (req, res) => {
       speaker_type: decision.speakerType,
       confidence: decision.confidence,
       reason: decision.reason,
+      end_call: decision.endCall === true,
       turn_id: turnId,
     });
   } catch (error) {
@@ -7356,9 +7611,25 @@ app.post('/webhooks/vox/classify-completion', async (req, res) => {
 
 // Voximplant webhook: call events (disconnected, failed, no_answer, busy)
 app.post('/webhooks/vox', async (req, res) => {
-  res.status(200).end();
   const requestId = (req as express.Request & { voxRequestId?: string }).voxRequestId || null;
   const payload = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+  // Production Realtime must use its authenticated endpoint; otherwise the
+  // legacy public webhook could bypass per-call authentication by call_id.
+  try {
+    const callId = typeof payload.call_id === 'string' ? payload.call_id : '';
+    const session = callId ? await prisma.voiceCallSession.findUnique({ where: { callId }, select: { scenario: true } }) : null;
+    if (session?.scenario === 'openai_realtime' || session?.scenario === 'pipecat') {
+      res.status(403).json({ error: 'Use the authenticated realtime lifecycle endpoint.' }); return;
+    }
+  } catch (error) {
+    console.error('[webhooks/vox] lifecycle routing failed:', error instanceof Error ? error.message : error);
+    res.status(503).end(); return;
+  }
+  res.status(200).end();
+  await processVoxWebhookPayload(payload, requestId);
+});
+
+async function processVoxWebhookPayload(payload: Record<string, unknown>, requestId: string | null = null): Promise<void> {
   const voxSessionIdRaw =
     (payload as { vox_session_id?: unknown }).vox_session_id ??
     (payload as { vox_call_id?: unknown }).vox_call_id ??
@@ -7471,6 +7742,26 @@ app.post('/webhooks/vox', async (req, res) => {
       });
     });
   }
+}
+
+app.post('/webhooks/vox-openai-realtime', (req, res) => {
+  void handleProductionRealtimeWebhook(req, res, processVoxWebhookPayload).catch((error) => {
+    console.error('[voice/realtime] lifecycle processing failed:', error instanceof Error ? error.message : error);
+    if (!res.headersSent) res.status(500).json({ error: 'Realtime lifecycle processing failed.' });
+  });
+});
+
+app.get('/api/admin/unassigned-calls', (req, res) => {
+  void listUnassignedCalls(req, res).catch(error => {
+    reportError(error, { task: 'unassigned-calls list' });
+    res.status(500).json({ error: 'Не удалось загрузить звонки.' });
+  });
+});
+app.post('/api/admin/unassigned-calls/:id/assign', (req, res) => {
+  void assignUnassignedCall(req, res).catch(error => {
+    reportError(error, { task: 'unassigned-calls assign' });
+    res.status(500).json({ error: 'Не удалось назначить ответственного. Обновите список и повторите.' });
+  });
 });
 
 // Admin: call history from DB (persisted; same phone = multiple cards)
@@ -7544,7 +7835,7 @@ app.get('/api/admin/call-history', async (req, res) => {
     });
     res.json({ calls });
   } catch (err) {
-    console.error('call-history error:', err);
+    reportError(err, { task: 'call-history error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -7568,7 +7859,7 @@ app.get('/api/admin/call-history/:id', async (req, res) => {
       recordingUrl: session.recordingUrl,
     });
   } catch (err) {
-    console.error('call-history/:id error:', err);
+    reportError(err, { task: 'call-history/:id error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -7578,7 +7869,7 @@ app.get('/api/admin/call-recordings/:callId', async (req, res) => {
     const callId = String(req.params.callId || '').trim();
     if (!callId) return res.status(400).json({ error: 'Missing callId.' });
     const session = await prisma.voiceCallSession.findFirst({
-      where: { AND: [{ callId }, buildVoiceCallSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] },
+      where: { AND: [{ callId }, withUnassignedCallsReadScope(req.authAccount, buildVoiceCallSessionScopeWhere(req.authAccount, getActiveAdminRole(req)))] },
       select: { recordingStatus: true },
     });
     if (!session || session.recordingStatus !== 'ready') {
@@ -7997,7 +8288,7 @@ app.get('/api/admin/analytics/overview', async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('analytics/overview error:', err);
+    reportError(err, { task: 'analytics/overview error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8013,7 +8304,7 @@ app.post('/api/admin/analytics/comparison-summary', async (req, res) => {
     const item = await generateComparisonAISummary({ level, items });
     res.json({ item });
   } catch (err) {
-    console.error('analytics/comparison-summary error:', err);
+    reportError(err, { task: 'analytics/comparison-summary error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8073,7 +8364,7 @@ app.get('/api/admin/analytics/dealerships', async (req, res) => {
     });
     res.json({ items });
   } catch (err) {
-    console.error('analytics/dealerships error:', err);
+    reportError(err, { task: 'analytics/dealerships error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8128,7 +8419,7 @@ app.get('/api/admin/analytics/holdings', async (_req, res) => {
     });
     res.json({ items });
   } catch (err) {
-    console.error('analytics/holdings error:', err);
+    reportError(err, { task: 'analytics/holdings error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8138,7 +8429,7 @@ app.get('/api/admin/call-report-problems', async (_req, res) => {
     const items = await getCallReportProblemCatalog(prisma);
     res.json({ items });
   } catch (error) {
-    console.error('call-report-problems error:', error);
+    reportError(error, { task: 'call-report-problems error' });
     res.status(500).json({ error: 'Не удалось загрузить справочник проблем.' });
   }
 });
@@ -8310,7 +8601,7 @@ app.get('/api/admin/analytics/holdings/:id', async (req, res) => {
 
     res.json({ item });
   } catch (err) {
-    console.error('analytics/holdings/:id error:', err);
+    reportError(err, { task: 'analytics/holdings/:id error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8406,7 +8697,7 @@ app.get('/api/admin/analytics/dealerships/:id/plans', async (req, res) => {
 
     res.json({ items });
   } catch (err) {
-    console.error('analytics/dealerships/:id/plans error:', err);
+    reportError(err, { task: 'analytics/dealerships/:id/plans error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8444,7 +8735,7 @@ app.post('/api/admin/analytics/dealerships/:id/plans/:planId/exclude', async (re
     res.json({ success: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Не удалось исключить точку из расписания.';
-    console.error('analytics/dealerships/:id/plans/:planId/exclude error:', err);
+    reportError(err, { task: 'analytics/dealerships/:id/plans/:planId/exclude error' });
     res.status(message.includes('доступ') ? 403 : 500).json({ error: message });
   }
 });
@@ -8613,7 +8904,7 @@ app.get('/api/admin/analytics/dealerships/:id', async (req, res) => {
     };
     res.json({ item });
   } catch (err) {
-    console.error('analytics/dealerships/:id error:', err);
+    reportError(err, { task: 'analytics/dealerships/:id error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8642,7 +8933,7 @@ app.get('/api/admin/analytics/managers/:id/plans', async (req, res) => {
 
     res.json({ items });
   } catch (err) {
-    console.error('analytics/managers/:id/plans error:', err);
+    reportError(err, { task: 'analytics/managers/:id/plans error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -8677,7 +8968,7 @@ app.post('/api/admin/analytics/managers/:id/plans/:planId/exclude', async (req, 
     res.json({ success: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Не удалось исключить менеджера из расписания.';
-    console.error('analytics/managers/:id/plans/:planId/exclude error:', err);
+    reportError(err, { task: 'analytics/managers/:id/plans/:planId/exclude error' });
     res.status(message.includes('доступ') ? 403 : 500).json({ error: message });
   }
 });
@@ -8932,7 +9223,7 @@ app.get('/api/admin/analytics/managers/:id', async (req, res) => {
     };
     res.json({ item });
   } catch (err) {
-    console.error('analytics/managers/:id error:', err);
+    reportError(err, { task: 'analytics/managers/:id error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -9002,7 +9293,7 @@ app.get('/api/admin/analytics/managers', async (_req, res) => {
     });
     res.json({ items });
   } catch (err) {
-    console.error('analytics/managers error:', err);
+    reportError(err, { task: 'analytics/managers error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -9163,7 +9454,7 @@ app.get('/api/admin/super-admin/audits', async (req, res) => {
 
     res.json({ audits: items });
   } catch (err) {
-    console.error('super-admin/audits error:', err);
+    reportError(err, { task: 'super-admin/audits error' });
     res.json({ audits: [] });
   }
 });
@@ -9183,11 +9474,12 @@ async function buildTrainerAuditDetailItem(session: {
   topRecommendationsJson: string | null;
   dimensionsJson: string | null;
   objectionsAnalysisJson: string | null;
-  employee?: { fullName: string; dealership?: { id: string; name: string; city: string | null; holding?: { id: string; name: string } | null } | null } | null;
+  employee?: { accountId?: string | null; fullName: string; dealership?: { id: string; name: string; city: string | null; holding?: { id: string; name: string } | null } | null } | null;
   branch?: { id: string; name: string; city: string | null; holding?: { id: string; name: string } | null } | null;
   company?: { id: string; name: string } | null;
   scenario?: { id: string; name: string } | null;
 }) {
+  const recording = await trainerRecordingService.forReport(session.id, session.status);
   let evaluation = safeJsonParseLocal<Record<string, unknown> | null>(session.evaluationJson, null);
   const score = scoreFromTrainerEvaluation(evaluation, session.score);
   const planCriteria = extractPlanCriteriaEvaluation(evaluation);
@@ -9249,7 +9541,7 @@ async function buildTrainerAuditDetailItem(session: {
       text: String(line.text || line.content || '').trim(),
     }))
     .filter((line) => line.text);
-  let unifiedReport = normalizeUnifiedCallReport(
+  let unifiedReport = normalizeStoredUnifiedCallReport(
     evaluation?.unified_call_report,
     {
       totalScore: score,
@@ -9261,39 +9553,28 @@ async function buildTrainerAuditDetailItem(session: {
     },
     catalog,
   );
-  if (unifiedReport) {
-    const repairedReport = await ensureFindingBetterExamples(unifiedReport, reportTranscript);
-    if (repairedReport !== unifiedReport) {
-      unifiedReport = repairedReport;
-      evaluation = {
-        ...(evaluation ?? {}),
-        unified_call_report: unifiedReport,
-      };
-      await prisma.trainerSession.update({
-        where: { id: session.id },
-        data: { evaluationJson: JSON.stringify(evaluation) },
-      });
-    }
-  }
-  if (!unifiedReport && reportTranscript.length >= 2) {
-    try {
-      unifiedReport = await generateUnifiedTrainerReport({
+  if (!unifiedReport && evaluation && Object.keys(evaluation).length && reportTranscript.length >= 2 && ['completed', 'failed'].includes(session.status)) {
+    const evaluationSnapshot = evaluation;
+    scheduleAuditReportBackfill(`trainer:${session.id}`, () => withCostContext({
+      entityType: 'trainer_session', entityId: session.id, stage: 'report_backfill',
+    }, async () => {
+      const generated = await generateUnifiedTrainerReport({
         transcript: reportTranscript,
         totalScore: score,
-        evaluation: evaluation ?? {},
+        evaluation: evaluationSnapshot,
         scenarioName: session.scenario?.name ?? null,
       });
-      evaluation = {
-        ...(evaluation ?? {}),
-        unified_call_report: unifiedReport,
-      };
-      await prisma.trainerSession.update({
-        where: { id: session.id },
-        data: { evaluationJson: JSON.stringify(evaluation) },
+      assertAuditAnalyticsCurrent();
+      const latest = await prisma.trainerSession.findUnique({ where: { id: session.id }, select: { evaluationJson: true } });
+      if (!latest) return;
+      const current = safeJsonParseLocal<Record<string, unknown> | null>(latest.evaluationJson, null);
+      if (!current || current.unified_call_report) return;
+      assertAuditAnalyticsCurrent();
+      await prisma.trainerSession.updateMany({
+        where: { id: session.id, evaluationJson: latest.evaluationJson },
+        data: { evaluationJson: JSON.stringify({ ...current, unified_call_report: generated }), reportCheckpointJson: null },
       });
-    } catch (reportError) {
-      console.warn('trainer audit detail unified report generation failed:', reportError instanceof Error ? reportError.message : reportError);
-    }
+    }));
   }
 
   return {
@@ -9301,6 +9582,7 @@ async function buildTrainerAuditDetailItem(session: {
     type: 'trainer' as const,
     dateTime: endedAt.toISOString(),
     employeeId: session.employeeId,
+    employeeAccountId: session.employee?.accountId ?? null,
     employeeName: session.employee?.fullName ?? 'Не назначен',
     dealershipId: branch?.id ?? '',
     dealershipName: branch?.name ?? company?.name ?? 'Без точки',
@@ -9328,11 +9610,112 @@ async function buildTrainerAuditDetailItem(session: {
     scenarioName: session.scenario?.name ?? null,
     assignedBy: null,
     failReason: session.failureReason ? getFailureReasonLabel(session.failureReason) : null,
+    analyticsProgress: auditAnalyticsProgress({
+      key: `trainer:${session.id}`, transcriptReady: reportTranscript.length >= 2,
+      startedAt: session.completedAt ?? session.startedAt,
+      evaluationReady: Boolean(evaluation && Object.keys(evaluation).length), reportReady: Boolean(unifiedReport),
+      unavailable: session.status === 'cancelled',
+    }),
     unifiedReport,
+    ...recording,
   };
 }
 
+// The same scope as the trainer report applies to playback, status and download.
+// Staff can only access their own sessions; admins remain company/dealer scoped.
+app.get('/api/admin/trainer-recordings/:sessionId/:action?', createTrainerRecordingHandler({
+  findScopedSession: (req, id) => prisma.trainerSession.findFirst({
+      where: { AND: [{ id }, buildTrainerSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] },
+      select: { id: true, status: true },
+  }),
+  forReport: (id, status) => trainerRecordingService.forReport(id, status),
+  recordingPath: trainerRecordingPath,
+}));
+
+app.delete('/api/admin/audits/:id', createDeleteAuditHandler({
+  db: prisma,
+  isCallProcessing: isVoiceCallFinalizing,
+  invalidateAnalytics: () => {
+    teamSummaryCache = { data: null, expiresAt: 0 };
+    voiceDashboardCache = { data: null, expiresAt: 0 };
+  },
+}));
+
+app.post('/api/admin/audits/:id/retry-report', createRetryAuditReportHandler(async (req, id) => {
+  if (id.startsWith('trainer-')) {
+    const session = await prisma.trainerSession.findFirst({
+      where: { AND: [{ id: id.slice('trainer-'.length) }, buildTrainerSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] },
+      include: { scenario: true },
+    });
+    if (!session) return null;
+    const evaluation = safeJsonParseLocal<Record<string, unknown> | null>(session.evaluationJson, null);
+    return {
+      key: `trainer:${session.id}`, stage: evaluation ? 'report' as const : 'evaluation' as const,
+      finished: ['completed', 'failed'].includes(session.status), unavailable: session.status === 'cancelled',
+      reportReady: Boolean(evaluation?.unified_call_report),
+      run: () => withCostContext({ entityType: 'trainer_session', entityId: session.id, stage: 'report_retry' }, async () => {
+        if (!evaluation) {
+          await regenerateTrainerSessionReport(session.id);
+          const latest = await prisma.trainerSession.findUnique({ where: { id: session.id }, select: { evaluationJson: true } });
+          if (latest && !safeJsonParseLocal<Record<string, unknown> | null>(latest.evaluationJson, null)?.unified_call_report) {
+            throw new Error('Trainer report could not be recovered');
+          }
+          return;
+        }
+        const transcript = safeArray<TrainerTranscriptTurn>(session.transcriptJson);
+        const generated = await generateUnifiedTrainerReport({
+          transcript, totalScore: scoreFromTrainerEvaluation(evaluation, session.score), evaluation,
+          scenarioName: session.scenario?.name ?? null,
+        });
+        assertAuditAnalyticsCurrent();
+        await prisma.trainerSession.updateMany({
+          where: { id: session.id, evaluationJson: session.evaluationJson },
+          data: { evaluationJson: JSON.stringify({ ...evaluation, unified_call_report: generated }), reportCheckpointJson: null },
+        });
+      }),
+    };
+  }
+  const session = await prisma.voiceCallSession.findFirst({
+    where: { AND: [{ id: Number(id.replace(/^call-/, '')) }, buildVoiceCallSessionScopeWhere(req.authAccount, getActiveAdminRole(req))] },
+  });
+  if (!session) return null;
+  const evaluation = safeJsonParseLocal<Record<string, unknown> | null>(session.evaluationJson, null);
+  const transcript = safeArray<{ role: 'manager' | 'client'; text: string }>(session.transcriptJson);
+  return {
+    key: `voice:${session.callId}`,
+    stage: evaluation ? 'report' as const : transcript.length >= 2 ? 'evaluation' as const : 'transcription' as const,
+    finished: Boolean(session.endedAt),
+    unavailable: ['no_answer', 'busy', 'failed', 'cancelled'].includes(session.outcome ?? '')
+      || (transcript.length >= 2 && !assessCallReportEligibility(transcript, { ivrDetected: session.ivrDetected }).eligible),
+    reportReady: Boolean(evaluation?.unified_call_report),
+    run: () => withCostContext({ entityType: 'voice_call', entityId: session.callId, stage: 'report_retry' }, async () => {
+      if (!evaluation) {
+        // Reuse transcript recovery and the original checklist/scenario. Preserve the
+        // actual end time so a manual retry never extends the recorded call duration.
+        await finalizeVoiceCallSession({
+          call_id: session.callId, event: 'disconnected', to: session.to,
+          ts: session.endedAt!.toISOString(), transcript,
+          vox_session_id: session.voxSessionId ?? undefined,
+          recording_started: ['ready', 'pending', 'processing', 'failed'].includes(session.recordingStatus ?? ''),
+          ivr: session.ivrDetected,
+        }, { restart: true });
+      }
+      const latest = await prisma.voiceCallSession.findUnique({ where: { id: session.id } });
+      assertAuditAnalyticsCurrent();
+      if (!latest) return;
+      const current = safeJsonParseLocal<Record<string, unknown> | null>(latest.evaluationJson, null);
+      if (!current) throw new Error('Call evaluation could not be recovered');
+      if (current.unified_call_report) return;
+      // The full pipeline already attempted this stage. If it failed, expose
+      // that failure rather than immediately paying for another hidden retry.
+      if (!evaluation) throw new Error('Call report could not be recovered');
+      await regenerateVoiceReport(session.callId);
+    }),
+  };
+}));
+
 app.get('/api/admin/audits/:id', async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     const rawId = String(req.params.id || '').trim();
     if (rawId.startsWith('trainer-')) {
@@ -9362,7 +9745,7 @@ app.get('/api/admin/audits/:id', async (req, res) => {
       where: {
         AND: [
           { id: numericId },
-          buildVoiceCallSessionScopeWhere(req.authAccount, getActiveAdminRole(req)),
+          withUnassignedCallsReadScope(req.authAccount, buildVoiceCallSessionScopeWhere(req.authAccount, getActiveAdminRole(req))),
         ],
       },
       include: {
@@ -9436,7 +9819,7 @@ app.get('/api/admin/audits/:id', async (req, res) => {
         const ratio = item.maxScore > 0 ? item.score / item.maxScore : 0;
         const result = ratio >= 0.8 ? 'pass' as const : ratio >= 0.4 ? 'warn' as const : 'fail' as const;
         return {
-          label: item.expectedAnswer || `Критерий скрипта ${index + 1}`,
+          label: item.label || `Критерий скрипта ${index + 1}`,
           result,
           quote: item.evidence || `Баллы: ${round1(item.score)} из ${round1(item.maxScore)}`,
         };
@@ -9477,7 +9860,7 @@ app.get('/api/admin/audits/:id', async (req, res) => {
         const maxScore = item.maxScore > 0 ? item.maxScore : 100;
         const lostPercent = Math.round(((maxScore - item.score) / maxScore) * 100);
         return {
-          issue: item.expectedAnswer || `Критерий скрипта ${index + 1}`,
+          issue: item.label || `Критерий скрипта ${index + 1}`,
           evidence: item.evidence,
           percent: Math.max(0, Math.min(100, lostPercent)),
         };
@@ -9539,44 +9922,18 @@ app.get('/api/admin/audits/:id', async (req, res) => {
       }))
       .filter((line) => line.text);
     const catalog = await getCallReportProblemCatalog(prisma);
-    let unifiedReport = normalizeUnifiedCallReport(
+    const reportScenario = safeJsonParseLocal<{ prompt?: string }>(session.caseContextJson, {});
+    let unifiedReport = normalizeStoredUnifiedCallReport(
       evaluation?.unified_call_report,
-      { totalScore: score, transcript: reportTranscript, dimensionScores: dimensions, evaluation },
+      { totalScore: score, transcript: reportTranscript, dimensionScores: dimensions, evaluation, scenarioContext: reportScenario.prompt },
       catalog,
     );
-    if (unifiedReport) {
-      const repairedReport = await ensureFindingBetterExamples(unifiedReport, reportTranscript);
-      if (repairedReport !== unifiedReport) {
-        unifiedReport = repairedReport;
-        evaluation = {
-          ...(evaluation ?? {}),
-          unified_call_report: unifiedReport,
-        };
-        await prisma.voiceCallSession.update({
-          where: { id: session.id },
-          data: { evaluationJson: JSON.stringify(evaluation) },
-        });
-      }
-    }
-    if (!unifiedReport && type === 'call' && evaluation && reportTranscript.length >= 2) {
-      try {
-        unifiedReport = await generateUnifiedCallReport({
-          transcript: reportTranscript,
-          outcome: session.outcome,
-          totalScore: score,
-          evaluation,
-        });
-        evaluation = {
-          ...evaluation,
-          unified_call_report: unifiedReport,
-        };
-        await prisma.voiceCallSession.update({
-          where: { id: session.id },
-          data: { evaluationJson: JSON.stringify(evaluation) },
-        });
-      } catch (reportError) {
-        console.warn('admin/audits/:id unified report generation failed:', reportError instanceof Error ? reportError.message : reportError);
-      }
+    if (!unifiedReport && type === 'call' && evaluation && Object.keys(evaluation).length && reportTranscript.length >= 2
+      && !['no_answer', 'busy', 'failed', 'cancelled'].includes(session.outcome ?? '')
+      && assessCallReportEligibility(reportTranscript, { ivrDetected: session.ivrDetected }).eligible) {
+      // Return the snapshot immediately. Opening/polling an audit must not wait
+      // minutes for an LLM response or start another copy of the same repair.
+      if (!session.failureReason) scheduleAuditReportBackfill(`voice:${session.callId}`, () => regenerateVoiceReport(session.callId));
     }
 
     res.json({
@@ -9585,6 +9942,7 @@ app.get('/api/admin/audits/:id', async (req, res) => {
         type,
         dateTime: session.startedAt.toISOString(),
         employeeId: session.managerId ?? '',
+        employeeAccountId: session.manager?.accountId ?? null,
         employeeName: session.manager?.fullName ?? 'Не назначен',
         dealershipId: session.dealershipId ?? '',
         dealershipName: session.dealership?.name ?? session.to,
@@ -9627,11 +9985,18 @@ app.get('/api/admin/audits/:id', async (req, res) => {
         } : {}),
         recordingStatus: session.recordingStatus,
         recordingUrl: session.recordingUrl,
+        analyticsProgress: auditAnalyticsProgress({
+          key: `voice:${session.callId}`, transcriptReady: reportTranscript.length >= 2,
+          startedAt: session.endedAt ?? session.startedAt,
+          evaluationReady: Boolean(evaluation && Object.keys(evaluation).length), reportReady: Boolean(unifiedReport),
+          failureReason: session.failureReason,
+          unavailable: ['no_answer', 'busy', 'cancelled'].includes(session.outcome ?? ''),
+        }),
         unifiedReport,
       },
     });
   } catch (err) {
-    console.error('admin/audits/:id error:', err);
+    reportError(err, { task: 'admin/audits/:id error' });
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -9730,7 +10095,7 @@ app.get('/api/admin/super-admin/time-series', async (_req, res) => {
 
     res.json({ series });
   } catch (err) {
-    console.error('super-admin/time-series error:', err);
+    reportError(err, { task: 'super-admin/time-series error' });
     res.json({ series: [] });
   }
 });
@@ -9764,7 +10129,7 @@ app.get('/api/admin/super-admin/mock-entities', async (req, res) => {
       : [];
     res.json({ companies, dealers });
   } catch (err) {
-    console.error('super-admin/mock-entities error:', err);
+    reportError(err, { task: 'super-admin/mock-entities error' });
     res.json({ companies: [], dealers: [] });
   }
 });
@@ -9786,7 +10151,7 @@ app.get('/api/admin/super-admin/settings', async (_req, res) => {
       telephonyProvider: 'Voximplant',
     });
   } catch (err) {
-    console.error('super-admin/settings error:', err);
+    reportError(err, { task: 'super-admin/settings error' });
     res.json({
       totalScripts: 0,
       totalPhones: 0,
@@ -9815,7 +10180,7 @@ app.get('*', (req, res, next) => {
 Sentry.setupExpressErrorHandler(app);
 
 app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error('Unhandled HTTP error:', error);
+  reportError(error, { task: 'Unhandled HTTP error' });
   if (res.headersSent) return;
   res.locals.sentryExceptionCaptured = true;
   const httpError = error as { status?: unknown; type?: unknown };
@@ -9842,6 +10207,17 @@ app.use((req, res) => {
   );
 });
 
+let activeHttpServer: http.Server | https.Server | null = null;
+export async function closeHttpServer(): Promise<void> {
+  const server = activeHttpServer;
+  if (!server) return;
+  activeHttpServer = null;
+  await new Promise<void>(resolve => {
+    const timeout = setTimeout(() => { server.closeAllConnections(); resolve(); }, 3000);
+    timeout.unref();
+    server.close(() => { clearTimeout(timeout); resolve(); });
+  });
+}
 export function startServer(): Promise<void> {
   return new Promise((resolve, reject) => {
     // Try multiple paths for certificates (dev and production)
@@ -9880,6 +10256,8 @@ export function startServer(): Promise<void> {
     const useHttp = useTunnel || isLocalhost || !certPath || !keyPath || !config.miniAppUrl.startsWith('https://');
 
     const onListen = () => {
+      startCallAnalysisRecovery(finalizeVoiceCallSession, isVoiceCallFinalizing);
+      startProductionPipecatRecovery(processVoxWebhookPayload);
       startCallBatchOrchestrator();
       startCallPlanScheduler();
       startImportScheduler();
@@ -9903,21 +10281,43 @@ export function startServer(): Promise<void> {
         console.error('[ERROR] Port ' + port + ' is already in use.');
         console.error('        Stop the other process or use another port: PORT=3002 npm run dev');
       } else {
-        console.error('[ERROR] Server error:', err);
+        reportError(err, { task: '[ERROR] Server error' });
       }
       reject(err);
     };
 
     function attachVoiceStream(server: http.Server | https.Server): void {
+      const upgradeAutoTesting = createAutoTestingUpgradeHandler((id, ownerId, target) => target === 'trainer' ? trainerAutoTesting.load(id, ownerId) : target === 'report' ? reportAutoTesting.load(id, ownerId) : loadOwnedRegressionRun(id, ownerId));
       const wss = new WebSocketServer({ noServer: true });
-      wss.on('connection', (ws, _req) => {
+      wss.on('connection', (ws, request) => {
+        if (request.url?.startsWith('/voice/openai-realtime')) {
+          handleCometRealtimeTestSocket(ws, request.url);
+          return;
+        }
+        if (request.url?.startsWith('/voice/comet-realtime-test')) {
+          console.log('[voice/comet-realtime-test] Voximplant media connected');
+          handleCometRealtimeTestSocket(ws, request.url);
+          return;
+        }
+        if (request.url?.startsWith('/voice/yandex-realtime-test')) {
+          console.log('[voice/yandex-realtime-test] Voximplant media connected');
+          handleYandexRealtimeTestSocket(ws, request.url);
+          return;
+        }
         console.log('[voice/stream] Client connected, waiting for message');
-        ws.on('message', (data: Buffer | string) => {
-          handleVoiceStreamMessage(ws, data.toString());
-        });
+        ws.on('message', (data: Buffer | string) => handleVoiceStreamMessage(ws, data.toString()));
       });
+      const upgradeCallPlanHistory = createCallPlanHistoryUpgradeHandler();
       server.on('upgrade', (request, socket, head) => {
-        if (request.url?.startsWith('/voice/stream')) {
+        if (upgradeCallPlanHistory(request, socket, head)) return;
+        if (handlePipecatPublicUpgrade(request, socket, head)) return;
+        if (upgradeAutoTesting(request, socket, head)) return;
+        if (
+          request.url?.startsWith('/voice/stream')
+          || request.url?.startsWith('/voice/openai-realtime')
+          || request.url?.startsWith('/voice/comet-realtime-test')
+          || request.url?.startsWith('/voice/yandex-realtime-test')
+        ) {
           wss.handleUpgrade(request, socket, head, (ws) => {
             wss.emit('connection', ws, request);
           });
@@ -9933,6 +10333,7 @@ export function startServer(): Promise<void> {
         cert: fs.readFileSync(certPath),
       };
       const httpsServer = https.createServer(options, app);
+      activeHttpServer = httpsServer;
       attachVoiceStream(httpsServer);
       httpsServer.on('error', onError);
       httpsServer.listen(port, host, () => {
@@ -9943,6 +10344,7 @@ export function startServer(): Promise<void> {
       });
     } else {
       const httpServer = http.createServer(app);
+      activeHttpServer = httpServer;
       attachVoiceStream(httpServer);
       httpServer.on('error', onError);
       httpServer.listen(port, host, () => {

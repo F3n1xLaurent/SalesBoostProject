@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useUnit } from 'effector-react';
 import { useLocation, useNavigate } from 'react-router';
+import { watchCallPlanHistory } from '../../../shared/api/callPlanHistory';
 import {
   createCallCustomerProfile,
   createCallCustomerVoice,
@@ -65,6 +66,7 @@ import { SlideOver } from '../../../shared/ui/slide-over';
 import { useToast } from '../../../shared/ui/toast/ToastProvider';
 import { UnsavedChangesModal } from '../../../shared/ui/unsaved-changes-modal';
 import { AuditAnalyticsReport } from '../../../widgets/audit-analytics-report';
+import { CallError } from '../../../widgets/call-error/ui/CallError';
 
 const PROFILE_FORM_ID = 'call-settings-profile-form';
 const VOICE_EDIT_FORM_ID = 'call-settings-voice-edit-form';
@@ -1164,7 +1166,7 @@ function ScriptEditor(props: {
   useEffect(() => {
     setForm((current) => ({
       ...current,
-      dataCondition: { holdingId: props.holdingId, tags: current.dataCondition.tags },
+      dataCondition: { holdingId: props.holdingId, tags: current.dataCondition.holdingId === props.holdingId ? current.dataCondition.tags : [] },
     }));
   }, [props.holdingId]);
 
@@ -1179,13 +1181,6 @@ function ScriptEditor(props: {
       .then((items) => {
         if (cancelled) return;
         setTags(items);
-        setForm((current) => ({
-          ...current,
-          dataCondition: {
-            ...current.dataCondition,
-            tags: current.dataCondition.tags.filter((tag) => items.includes(tag)),
-          },
-        }));
       })
       .catch(() => {
         if (!cancelled) setTags([]);
@@ -1223,16 +1218,17 @@ function ScriptEditor(props: {
   }, [form.dataCondition.holdingId, form.dataCondition.tags]);
 
   const selectedTags = form.dataCondition.tags;
+  const availableTags = useMemo(() => [...new Set([...tags, ...selectedTags])], [tags, selectedTags]);
   const filteredTags = useMemo(() => {
     const query = tagSearch.trim().toLowerCase();
-    const orderedTags = [...tags].sort((a, b) => {
+    const orderedTags = [...availableTags].sort((a, b) => {
       const aSelected = selectedTags.includes(a) ? 0 : 1;
       const bSelected = selectedTags.includes(b) ? 0 : 1;
       return aSelected - bSelected || a.localeCompare(b, 'ru');
     });
     if (!query) return orderedTags;
     return orderedTags.filter((tag) => tag.toLowerCase().includes(query));
-  }, [tagSearch, tags, selectedTags]);
+  }, [tagSearch, availableTags, selectedTags]);
 
   function updateForm(patch: Partial<CallScriptForm>) {
     setForm((current) => ({ ...current, ...patch }));
@@ -1456,13 +1452,13 @@ function ScriptEditor(props: {
           <div style={{ display: 'grid', gap: 8 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
               <span>Теги</span>
-              <span className="sa-meta">Выбрано: {selectedTags.length} из {tags.length}</span>
+              <span className="sa-meta">Выбрано: {selectedTags.length} из {availableTags.length}</span>
             </div>
             {!form.dataCondition.holdingId ? (
               <div className="sa-meta">Выберите компанию, чтобы увидеть теги из данных.</div>
             ) : tagsLoading ? (
               <div className="sa-meta">Загружаем теги...</div>
-            ) : tags.length === 0 ? (
+            ) : availableTags.length === 0 ? (
               <div className="sa-meta">У выбранной компании пока нет тегов.</div>
             ) : (
               <div style={{ border: '1px solid var(--sa-divider)', borderRadius: 14, overflow: 'hidden', background: '#fff' }}>
@@ -2321,6 +2317,10 @@ export function CallSettingsPage() {
   const [planCalls, setPlanCalls] = useState<CallPlanCallItem[]>([]);
   const [planCallsLoading, setPlanCallsLoading] = useState(false);
   const [planCallsRefreshing, setPlanCallsRefreshing] = useState(false);
+  const historyPlanRef = useRef<string | null>(null);
+  const historyRequestRef = useRef(0);
+  const historyRevisionRef = useRef(0);
+  historyPlanRef.current = route.tab === 'plan' && !route.edit && !route.create ? route.planId ?? null : null;
   const [initiatingPlanId, setInitiatingPlanId] = useState<string | null>(null);
   const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
   const [schedulePlan, setSchedulePlan] = useState<CallPlan | null>(null);
@@ -2471,6 +2471,8 @@ export function CallSettingsPage() {
     }
   }, [loading, navigate, plans, route, selectedPlan?.id, selectedPlan?.updatedAt]);
 
+  // Other calls changing status must not reload the currently open report.
+  const reportHistoryVersion = JSON.stringify(planCalls.find((item) => item.callId === reportCallId));
   useEffect(() => {
     if (!reportCallId) {
       resetAnalyticsDrawer();
@@ -2488,7 +2490,18 @@ export function CallSettingsPage() {
     }
 
     void loadCallAnalyticsDrawer(call);
-  }, [planCalls, planCallsLoading, reportCallId, route, selectedPlan?.id]);
+  }, [reportHistoryVersion, planCallsLoading, reportCallId, route, selectedPlan?.id]);
+
+  useEffect(() => {
+    if (route.tab !== 'plan' || !route.planId || route.edit || route.create || selectedPlan?.id !== route.planId) return;
+    const planId = route.planId;
+    return watchCallPlanHistory(planId, (items) => {
+      if (historyPlanRef.current !== planId) return;
+      historyRevisionRef.current++;
+      setPlanCalls((current) => JSON.stringify(current) === JSON.stringify(items) ? current : items);
+      setPlanCallsLoading(false);
+    });
+  }, [route.tab, route.planId, route.edit, route.create, selectedPlan?.id]);
 
   const sortedProfiles = useMemo(
     () => [...profiles].sort((a, b) => a.name.localeCompare(b.name, 'ru')),
@@ -2708,7 +2721,7 @@ export function CallSettingsPage() {
         title: result.failedJobs > 0 ? 'Прозвон запущен частично' : 'Прозвон инициирован',
         description: result.failedJobs > 0
           ? `Запущено: ${result.totalJobs}, ошибок: ${result.failedJobs}`
-          : `Запущено звонков: ${result.totalJobs}`,
+          : result.queuedJobs ? `В очереди на звонок: ${result.queuedJobs}` : `Запущено звонков: ${result.totalJobs}`,
       });
       if (selectedPlan?.id === plan.id || route.planId === plan.id) await openPlanHistory(result.item, { skipNavigate: true });
     } catch (initError) {
@@ -2722,15 +2735,23 @@ export function CallSettingsPage() {
   async function openPlanHistory(plan: CallPlan, options?: { skipNavigate?: boolean; background?: boolean }) {
     if (!options?.skipNavigate) navigate(`/call-settings/plans/${encodeURIComponent(plan.id)}`);
     setSelectedPlan(plan);
-    if (options?.background) setPlanCallsRefreshing(true);
-    else setPlanCallsLoading(true);
+    const background = options?.background || selectedPlan?.id === plan.id;
+    const request = ++historyRequestRef.current;
+    const revision = historyRevisionRef.current;
+    if (background) setPlanCallsRefreshing(true);
+    else { setPlanCalls([]); setPlanCallsLoading(true); }
     try {
-      setPlanCalls(await fetchCallPlanCalls(plan.id));
+      const items = await fetchCallPlanCalls(plan.id);
+      if (request === historyRequestRef.current && historyPlanRef.current === plan.id && revision === historyRevisionRef.current) {
+        setPlanCalls((current) => JSON.stringify(current) === JSON.stringify(items) ? current : items);
+      }
     } catch (historyError) {
-      setError(historyError instanceof Error ? historyError.message : 'Не удалось загрузить историю прозвона.');
+      if (request === historyRequestRef.current && historyPlanRef.current === plan.id) setError(historyError instanceof Error ? historyError.message : 'Не удалось загрузить историю прозвона.');
     } finally {
-      if (options?.background) setPlanCallsRefreshing(false);
-      else setPlanCallsLoading(false);
+      if (request === historyRequestRef.current) {
+        setPlanCallsRefreshing(false);
+        setPlanCallsLoading(false);
+      }
     }
   }
 
@@ -3076,7 +3097,7 @@ export function CallSettingsPage() {
                         <td>
                           <strong>{call.employeeName || 'Сотрудник'}</strong>
                           <div className="sa-meta" style={{ marginTop: 4 }}>{call.dealershipName || 'Точка не указана'}</div>
-                          {call.failureReason && <div style={{ color: '#b91c1c', fontSize: 12, marginTop: 4 }}>{call.failureReason}</div>}
+                          <CallError message={call.failureReason} detailsOnly style={{ color: '#b91c1c', fontSize: 12, marginTop: 4 }} />
                         </td>
                         <td>
                           <div>{call.phone}</div>
@@ -3126,7 +3147,7 @@ export function CallSettingsPage() {
           ) : analyticsDrawerError ? (
             <div className="sa-card" style={{ padding: 20 }}>
               <div style={{ color: '#b91c1c', fontWeight: 700 }}>Не удалось открыть аналитику</div>
-              <div className="sa-meta" style={{ marginTop: 8 }}>{analyticsDrawerError}</div>
+              <CallError message={analyticsDrawerError} className="sa-meta" style={{ marginTop: 8 }} />
             </div>
           ) : analyticsDrawerDetail ? (
             <AuditAnalyticsReport

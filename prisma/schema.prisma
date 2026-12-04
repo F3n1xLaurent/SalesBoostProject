@@ -45,12 +45,13 @@ model Account {
 /// events that cannot be reconstructed later (page/report/recommendation views).
 model ProductAnalyticsEvent {
   id               String   @id @default(cuid())
+  initiatedBy      String   @default("user")
   eventName        String
   accountId        String?
   role             String?
-  holdingId        String?
-  dealershipId     String?
-  managerId        String?
+  companyId        String?
+  branchId     String?
+  employeeId        String?
   targetType       String?
   targetId         String?
   route            String?
@@ -60,12 +61,13 @@ model ProductAnalyticsEvent {
   occurredAt       DateTime @default(now())
   createdAt        DateTime @default(now())
 
+  @@index([initiatedBy, occurredAt])
   @@index([eventName, occurredAt])
   @@index([accountId, occurredAt])
   @@index([role, occurredAt])
-  @@index([holdingId, occurredAt])
-  @@index([dealershipId, occurredAt])
-  @@index([managerId, occurredAt])
+  @@index([companyId, occurredAt])
+  @@index([branchId, occurredAt])
+  @@index([employeeId, occurredAt])
   @@map("product_analytics_events")
 }
 
@@ -76,10 +78,15 @@ model Holding {
   code        String?  @unique
   description String?
   type        String   @default("own") // "own" | "franchised"
+  isTest      Boolean  @default(false)
   isActive    Boolean  @default(true)
   isDeleted   Boolean  @default(false)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+
+  billingEnabled Boolean @default(false)
+  billingPayments BillingPayment[]
+  billingChanges BillingChange[]
 
   dealerships Dealership[]
   memberships AccountMembership[]
@@ -182,6 +189,7 @@ model ImportedItem {
   normalizedDataJson String
   tagsJson       String   @default("[]")
   contentHash    String
+  isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
@@ -190,6 +198,7 @@ model ImportedItem {
   @@unique([importSourceId, contentHash])
   @@index([importSourceId])
   @@index([externalId])
+  @@index([importSourceId, isActive])
   @@map("imported_items")
 }
 
@@ -652,6 +661,7 @@ model TrainerSession {
   caseContextJson        String    @default("{}")
   transcriptJson         String    @default("[]")
   evaluationJson         String?
+  reportCheckpointJson   String?   // private resumable report draft, never a published report
   dimensionsJson         String?
   checklistResultsJson   String?
   objectionsAnalysisJson String?
@@ -821,6 +831,21 @@ model AttemptAnswer {
 }
 
 // Voice call session: one row per call (same phone can have many sessions = history of calls).
+// Durable initial call-analysis backlog. The single application process owns
+// execution; queued/interrupted rows are recovered after its restart.
+model CallAnalysisJob {
+  callId      String   @id
+  runId       String
+  payloadJson String
+  status      String   @default("queued")
+  queuedAt    DateTime @default(now())
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  updatedAt   DateTime @updatedAt
+  @@index([status, queuedAt])
+  @@map("call_analysis_jobs")
+}
+
 model VoiceCallSession {
   id               Int       @id @default(autoincrement())
   callId           String    @unique  // UUID from start-voice-call
@@ -851,6 +876,7 @@ model VoiceCallSession {
   originalTranscriptJson String? // original realtime ASR, when a recording was retranscribed
   retranscriptionJson String? // JSON: second-pass model and result status
   evaluationJson   String?   // same shape as TrainingSession.evaluationJson (V2)
+  reportCheckpointJson String? // private resumable report draft, cleared after publication
   dimensionsJson   String?   // JSON: 4 dimension scores extracted from evaluationJson
   checklistResultsJson String? // JSON: checklist results extracted from evaluationJson
   caseContextJson  String?   // JSON: scenario/profile/item context used for the call
@@ -1248,4 +1274,44 @@ model SupportBitrixInstallation {
 
   @@index([status, updatedAt])
   @@map("support_bitrix_installations")
+}
+
+/// Manual payments grant modules for a company. Amounts are stored in kopecks.
+model BillingPayment {
+  id            String          @id @default(cuid())
+  holdingId     String
+  amountKopecks Int
+  paidAt        DateTime
+  startsAt      DateTime
+  endsAt        DateTime?
+  calls         Boolean         @default(false)
+  trainer       Boolean         @default(false)
+  comment       String
+  status        String          @default("active")
+  version       Int             @default(1)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  holding       Holding         @relation(fields: [holdingId], references: [id], onDelete: Restrict)
+  changes       BillingChange[]
+
+  @@index([holdingId, status, startsAt, endsAt])
+  @@map("billing_payments")
+}
+
+/// Immutable snapshots preserve payment and billing-setting edits and their authors.
+model BillingChange {
+  id         String          @id @default(cuid())
+  holdingId  String
+  paymentId  String?
+  actorId    String
+  actorName  String
+  action     String
+  beforeJson String?
+  afterJson  String
+  createdAt  DateTime        @default(now())
+  holding    Holding         @relation(fields: [holdingId], references: [id], onDelete: Restrict)
+  payment    BillingPayment? @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([holdingId, createdAt])
+  @@map("billing_changes")
 }

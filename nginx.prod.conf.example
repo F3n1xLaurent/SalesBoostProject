@@ -120,10 +120,11 @@ server {
     access_log /var/log/nginx/salesboost-public.access.log;
     error_log  /var/log/nginx/salesboost-public.error.log warn;
 
-    # Keep this redirect at nginx level so the public root never falls into an
-    # older cached SPA bundle whose `/` route may still require authentication.
+    # Serve the landing internally, keeping `/` and the original query string
+    # (including UTM tags) in the browser. The SPA renders `/` on the public host.
     location = / {
-        return 302 /landing;
+        proxy_pass http://salesboost_backend/landing;
+        include proxy_params;
     }
 
     location = /landing {
@@ -293,6 +294,39 @@ server {
         proxy_send_timeout 300s;
     }
 
+    # Pipecat ingress stays behind the backend's per-call/signed-asset gateway.
+    location ^~ /pipecat/ {
+        access_log off;
+        proxy_pass http://salesboost_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
+    # Primary call-plan audio: forward the WebSocket handshake, not an HTTP
+    # request that would fall through to the SPA. Query contains call tokens.
+    location = /voice/openai-realtime {
+        access_log off;
+        proxy_pass http://salesboost_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
     location = /voice/stream {
         proxy_pass http://salesboost_backend;
         proxy_http_version 1.1;
@@ -312,6 +346,39 @@ server {
         proxy_pass http://salesboost_backend;
         include proxy_params;
         proxy_read_timeout 300s;
+    }
+
+    # Autotest live progress uses a one-use ticket. Do not log its query string.
+    # Keep ordinary REST requests under the existing /api/ policy below.
+    location ~ ^/api/admin/auto-testing/[a-z-]+/runs/[A-Za-z0-9-]+/live$ {
+        access_log off;
+        proxy_pass http://salesboost_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
+    # Call history also uses a one-use ticket rather than an account token.
+    location ~ ^/api/admin/call-settings/plans/[A-Za-z0-9_-]+/calls/live$ {
+        access_log off;
+        proxy_pass http://salesboost_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
     }
 
     # A trainer turn can include STT, the text agent, the initial ElevenLabs

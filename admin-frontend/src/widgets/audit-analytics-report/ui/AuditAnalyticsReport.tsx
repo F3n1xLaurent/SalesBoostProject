@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useUnit } from 'effector-react';
-import type { AuditDetailItem } from '../../../shared/api/adminPanel';
+import { fetchAuditDetail, retryAuditReport, type AuditDetailItem } from '../../../shared/api/adminPanel';
 import { trackProductEvent } from '../../../shared/analytics/productAnalytics';
 import { ratingClass } from '../../../shared/lib/admin-panel/utils';
 import { $auth, apiFetch } from '../../../entities/session';
+import { enrichDialogExamples } from '../model/dialogExamples';
+import { TranscriptionReviewNotice } from './TranscriptionReviewNotice';
+import { ExampleReviewNotice } from './ExampleReviewNotice';
+import { AnalyticsProgress } from './AnalyticsProgress';
+import { mergeAuditRefresh, needsAnalyticsRefresh, pollAuditAnalytics } from '../model/analyticsPolling';
+import { CallError } from '../../call-error/ui/CallError';
 
 type UnifiedReport = NonNullable<AuditDetailItem['unifiedReport']>;
-type DialogLine = UnifiedReport['dialog'][number] & { betterExample?: string | null };
 
 const STATUS_LABELS: Record<AuditDetailItem['status'], string> = {
   completed: 'Завершён',
@@ -68,32 +73,6 @@ function resolveCategoryScores(
     ...item,
     score: fromBlocks.get(item.name) ?? fallback,
   }));
-}
-
-function enrichDialogExamples(
-  dialog: UnifiedReport['dialog'],
-  findings: UnifiedReport['keyFindings'],
-): DialogLine[] {
-  return dialog.map((line) => {
-    const existing = (line as DialogLine).betterExample?.trim() || null;
-    if (line.role !== 'manager') return { ...line, betterExample: null };
-    if (line.mark !== 'negative') return { ...line, betterExample: null };
-    if (existing) return { ...line, betterExample: existing };
-
-    const text = line.text.trim().toLowerCase();
-    const matched = findings.find((finding) => {
-      const quote = finding.quote.trim().toLowerCase();
-      if (!quote || !text) return false;
-      return text.includes(quote)
-        || quote.includes(text)
-        || text.includes(quote.slice(0, Math.min(40, quote.length)));
-    });
-
-    return {
-      ...line,
-      betterExample: matched?.betterExample?.trim() || null,
-    };
-  });
 }
 
 function ScoreGauge({ score }: { score: number }) {
@@ -240,7 +219,8 @@ function CallRecordingPlayer({
   }, [recordingUrl]);
 
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
-  const downloadUrl = canDownload && recordingUrl.startsWith('/api/admin/call-recordings/')
+  const isTrainerRecording = recordingUrl.startsWith('/api/admin/trainer-recordings/');
+  const downloadUrl = canDownload && (recordingUrl.startsWith('/api/admin/call-recordings/') || isTrainerRecording)
     ? `${recordingUrl}/download`
     : null;
 
@@ -285,10 +265,10 @@ function CallRecordingPlayer({
       if (blob.size === 0) throw new Error('Recording is empty');
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
-      const encodedCallId = recordingUrl.slice('/api/admin/call-recordings/'.length);
+      const encodedCallId = recordingUrl.slice((isTrainerRecording ? '/api/admin/trainer-recordings/' : '/api/admin/call-recordings/').length);
       const callId = decodeURIComponent(encodedCallId).replace(/[^A-Za-z0-9_-]/g, '_') || 'recording';
       anchor.href = objectUrl;
-      anchor.download = `call-${callId}.mp3`;
+      anchor.download = `${isTrainerRecording ? 'trainer' : 'call'}-${callId}.mp3`;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -304,8 +284,8 @@ function CallRecordingPlayer({
     <section className="sa-call-report-recording">
       <div className="sa-call-report-recording-copy">
         <div className="sa-call-report-recording-copy-text">
-          <strong>Запись звонка</strong>
-          <span>{loading ? 'Загружаем аудио…' : error ? 'Не удалось загрузить запись' : downloadError ? 'Не удалось скачать запись' : 'Можно прослушать разговор целиком'}</span>
+          <strong>{isTrainerRecording ? 'Запись тренировки' : 'Запись звонка'}</strong>
+          <span>{loading ? 'Загружаем аудио…' : error ? 'Не удалось загрузить запись' : downloadError ? 'Не удалось скачать запись' : isTrainerRecording ? 'Собрана из голосовых сообщений; паузы между репликами сокращены' : 'Можно прослушать разговор целиком'}</span>
         </div>
         {downloadUrl ? (
           <button
@@ -379,18 +359,123 @@ function CallRecordingPlayer({
   );
 }
 
+function TrainerRecordingPlayer({ detail }: { detail: AuditDetailItem }) {
+  const [info, setInfo] = useState<Pick<AuditDetailItem, 'recordingStatus' | 'recordingUrl' | 'recordingError'>>(detail);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
+  const sessionId = detail.id.replace(/^trainer-/, '');
+  useEffect(() => {
+    setInfo({ recordingStatus: detail.recordingStatus, recordingUrl: detail.recordingUrl, recordingError: detail.recordingError });
+    setRequestError(null);
+    if (detail.recordingStatus === 'ready' || detail.recordingStatus === 'failed') return;
+    const controller = new AbortController();
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = window.setTimeout(() => {
+      controller.abort();
+      setRequestError('Сборка занимает больше времени. Можно проверить статус ещё раз — отчёт уже доступен.');
+    }, 180_000);
+    async function poll() {
+      try {
+        const response = await apiFetch(`/api/admin/trainer-recordings/${encodeURIComponent(sessionId)}/status`, { signal: controller.signal });
+        if (!response.ok) throw new Error('Не удалось проверить готовность записи.');
+        const next = await response.json();
+        if (cancelled || controller.signal.aborted) return;
+        setInfo(next);
+        if (next.recordingStatus === 'ready' || next.recordingStatus === 'failed' || next.recordingStatus == null) {
+          window.clearTimeout(deadline);
+          return;
+        }
+        pollTimer = window.setTimeout(() => { void poll(); }, 1500);
+      } catch (error) {
+        if (!cancelled && !controller.signal.aborted) {
+          window.clearTimeout(deadline);
+          setRequestError(error instanceof Error ? error.message : 'Не удалось загрузить запись.');
+        }
+      }
+    }
+    void poll();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearTimeout(deadline);
+      window.clearTimeout(pollTimer);
+    };
+  }, [sessionId, detail.recordingStatus, detail.recordingUrl, detail.recordingError, reload]);
+
+  if (info.recordingStatus === 'ready' && info.recordingUrl) {
+    return <CallRecordingPlayer recordingUrl={info.recordingUrl} canDownload />;
+  }
+  return (
+    <section className="sa-call-report-recording">
+      <div className="sa-call-report-recording-copy">
+        <div className="sa-call-report-recording-copy-text">
+          <strong>Запись тренировки</strong>
+          <span>{requestError || info.recordingError || 'Собираем единое аудио из голосовых сообщений… Отчёт можно читать независимо от готовности записи.'}</span>
+        </div>
+        {requestError && <button type="button" onClick={() => setReload((value) => value + 1)}>Проверить ещё раз</button>}
+      </div>
+    </section>
+  );
+}
+
+function AuditRecording({ detail, canDownloadCall }: { detail: AuditDetailItem; canDownloadCall: boolean }) {
+  if (detail.type === 'trainer') return <TrainerRecordingPlayer detail={detail} />;
+  return detail.recordingStatus === 'ready' && detail.recordingUrl
+    ? <CallRecordingPlayer recordingUrl={detail.recordingUrl} canDownload={canDownloadCall} /> : null;
+}
+
 export function AuditAnalyticsReport({
-  detail,
+  detail: providedDetail,
   onOpenEmployee,
+  allowRetry = true,
 }: {
   detail: AuditDetailItem;
+  allowRetry?: boolean;
   onOpenEmployee?: (id: string) => void;
 }) {
   const auth = useUnit($auth);
+  const [refreshed, setRefreshed] = useState<AuditDetailItem | null>(null);
+  const [connectionErrorId, setConnectionErrorId] = useState<string | null>(null);
+  const [retryVersion, setRetryVersion] = useState(0);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<{ id: string; message: string } | null>(null);
+  const retryLock = useRef(false);
+  const currentId = useRef(providedDetail.id);
+  currentId.current = providedDetail.id;
+  const detail = mergeAuditRefresh(providedDetail, refreshed);
+  useEffect(() => {
+    if (auth.status !== 'authenticated' || !needsAnalyticsRefresh(detail)) return;
+    return pollAuditAnalytics({
+      load: (signal) => fetchAuditDetail(providedDetail.id, signal),
+      onDetail: (next) => { setRefreshed(next); setConnectionErrorId(null); },
+      onError: () => setConnectionErrorId(providedDetail.id),
+    });
+  }, [providedDetail.id, providedDetail.unifiedReport, providedDetail.recordingStatus, auth.status, retryVersion]);
+  const retryReport = async () => {
+    if (retryLock.current) return;
+    const id = detail.id;
+    retryLock.current = true;
+    setRetryingId(id);
+    setRetryError(null);
+    try {
+      const analyticsProgress = await retryAuditReport(id);
+      if (currentId.current !== id) return;
+      setRefreshed({ ...detail, analyticsProgress });
+      setConnectionErrorId(null);
+      setRetryVersion((value) => value + 1);
+    } catch (error) {
+      if (currentId.current === id) setRetryError({ id, message: error instanceof Error ? error.message : 'Не удалось запустить подготовку отчёта.' });
+    } finally {
+      retryLock.current = false;
+      setRetryingId(null);
+    }
+  };
   const isPlatformSuperadmin = auth.status === 'authenticated'
     && auth.user.memberships.some((membership) => membership.role === 'platform_superadmin');
   const canDownloadRecording = isPlatformSuperadmin;
   const report = detail.unifiedReport;
+  const analyticsPending = !report && ['waiting', 'processing'].includes(detail.analyticsProgress?.status ?? '');
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [findingsOpen, setFindingsOpen] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
@@ -409,17 +494,16 @@ export function AuditAnalyticsReport({
   useEffect(() => {
     if (!report) return;
     const targetType = detail.type === 'call' ? 'voice_call' : 'trainer_session';
-    const properties = { report_type: detail.type } as const;
+    const properties = { report_type: detail.type === 'call' ? 'call' : 'training', is_own: auth.status === 'authenticated' && detail.employeeAccountId === auth.user.account.id, surface: 'report' } as const;
     trackProductEvent('report_viewed', { targetType, targetId: detail.id, properties });
-    trackProductEvent('score_viewed', { targetType, targetId: detail.id, properties });
-  }, [detail.id, detail.type, report]);
+  }, [detail.id, detail.type, Boolean(report)]);
 
   const toggleFindings = () => {
     if (!findingsOpen) {
-      trackProductEvent('errors_viewed', {
+      trackProductEvent('report_findings_opened', {
         targetType: detail.type === 'call' ? 'voice_call' : 'trainer_session',
         targetId: detail.id,
-        properties: { report_type: detail.type },
+        properties: { report_type: detail.type === 'call' ? 'call' : 'training', is_own: auth.status === 'authenticated' && detail.employeeAccountId === auth.user.account.id, surface: 'report' },
       });
     }
     setFindingsOpen(!findingsOpen);
@@ -427,10 +511,10 @@ export function AuditAnalyticsReport({
 
   const toggleRecommendations = () => {
     if (!recommendationsOpen) {
-      trackProductEvent('recommendations_viewed', {
+      trackProductEvent('report_recommendations_opened', {
         targetType: detail.type === 'call' ? 'voice_call' : 'trainer_session',
         targetId: detail.id,
-        properties: { report_type: detail.type },
+        properties: { report_type: detail.type === 'call' ? 'call' : 'training', is_own: auth.status === 'authenticated' && detail.employeeAccountId === auth.user.account.id, surface: 'report' },
       });
     }
     setRecommendationsOpen(!recommendationsOpen);
@@ -442,7 +526,7 @@ export function AuditAnalyticsReport({
         <div>
           <div className="sa-call-report-eyebrow-row">
             <div className="sa-call-report-eyebrow">{detail.type === 'trainer' ? 'Отчёт по тренировке' : 'Отчёт по звонку'}</div>
-            <span className={`sa-status-badge ${STATUS_CLASS[detail.status]}`}>{STATUS_LABELS[detail.status]}</span>
+            <span className={`sa-status-badge ${analyticsPending ? 'sa-analytics-status-pending' : STATUS_CLASS[detail.status]}`}>{analyticsPending ? 'Расчёт аналитики' : STATUS_LABELS[detail.status]}</span>
           </div>
           <h1 className="sa-page-title sa-call-report-title">{detail.employeeName}</h1>
           <div className="sa-call-report-meta">
@@ -558,13 +642,13 @@ export function AuditAnalyticsReport({
                   <small>Доля выполненных условий сценария. Общая оценка рассчитывается отдельно.</small>
                 </div>
               ) : null}
-              {detail.failReason && <div className="sa-audit-fail-reason">{detail.failReason}</div>}
+              <CallError message={detail.failReason} className="sa-audit-fail-reason" />
             </div>
           </section>
 
-          {detail.type === 'call' && detail.recordingStatus === 'ready' && detail.recordingUrl && (
-            <CallRecordingPlayer recordingUrl={detail.recordingUrl} canDownload={canDownloadRecording} />
-          )}
+          <AuditRecording detail={detail} canDownloadCall={canDownloadRecording} />
+          <TranscriptionReviewNotice items={report.transcriptionUncertainties} />
+          <ExampleReviewNotice items={report.exampleReviews} />
 
           <section className="sa-call-report-block">
             <h2 className="sa-section-title">Категории</h2>
@@ -772,15 +856,10 @@ export function AuditAnalyticsReport({
         </>
       ) : (
         <>
-          {detail.type === 'call' && detail.recordingStatus === 'ready' && detail.recordingUrl && (
-            <CallRecordingPlayer recordingUrl={detail.recordingUrl} canDownload={canDownloadRecording} />
-          )}
-          <section className="sa-call-report-section">
-            <h2 className="sa-section-title">Отчёт</h2>
-            <p className="sa-call-report-section-desc">
-              Для полного отчёта нужны transcript и AI-оценка звонка. Если данные уже есть, откройте страницу позже: backend догенерирует отчёт и сохранит его.
-            </p>
-          </section>
+          <AuditRecording detail={detail} canDownloadCall={canDownloadRecording} />
+          <AnalyticsProgress key={`${detail.id}:${retryVersion}`} detail={detail} connectionLost={connectionErrorId === detail.id}
+            onRetry={allowRetry && auth.status === 'authenticated' ? retryReport : undefined}
+            retrying={retryingId === detail.id} retryError={retryError?.id === detail.id ? retryError.message : null} />
         </>
       )}
     </div>

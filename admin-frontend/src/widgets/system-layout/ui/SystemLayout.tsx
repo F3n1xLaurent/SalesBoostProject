@@ -1,3 +1,5 @@
+import { useUnit } from 'effector-react';
+import { $auth } from '../../../entities/session/model/model';
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { lockBodyScroll, unlockBodyScroll } from '../../../shared/lib/body-scroll-lock';
@@ -7,6 +9,8 @@ import '../../../shared/ui/styles/admin-panel.css';
 import '../../../shared/ui/styles/theme-brutal.css';
 import '../../../shared/ui/styles/admin-responsive.css';
 import { AdminSidebar } from '../../admin-sidebar/ui/AdminSidebar';
+import { AUDITS_CHANGED_EVENT } from '../../../shared/api/adminPanel';
+import { DevModeRoleContext, useDevMode } from '../../../entities/session/model/useDevMode';
 import type { AdminTab, AdminRole } from '../../admin-sidebar/ui/AdminSidebar';
 import { SalsaLogo } from '../../../shared/ui/logo/SalsaLogo';
 import type { DealerTab } from '../../../pages/dealer/ui/DealerContent';
@@ -51,7 +55,9 @@ function lazyNamed<T extends React.ComponentType<any>>(
   });
 }
 
+const UnassignedCallsPage = lazyNamed(() => import('../../../pages/unassigned-calls/ui/UnassignedCallsPage'), 'UnassignedCallsPage');
 const Dashboard = lazyNamed(() => import('../../../pages/dashboard/ui/DashboardPage'), 'Dashboard');
+const BillingPage = lazyNamed(() => import('../../../pages/billing/ui/BillingPage'), 'BillingPage');
 const HoldingsPage = lazyNamed(() => import('../../../pages/holdings/ui/HoldingsPage'), 'HoldingsPage');
 const Companies = lazyNamed(() => import('../../../pages/companies/ui/CompaniesPage'), 'Companies');
 const DealershipDirectionsPage = lazyNamed(() => import('../../../pages/dealership-directions/ui/DealershipDirectionsPage'), 'DealershipDirectionsPage');
@@ -67,6 +73,7 @@ const AuditDetail = lazyNamed(() => import('../../../pages/audit-detail/ui/Audit
 const AuditBatchDetail = lazyNamed(() => import('../../../pages/audit-batch-detail/ui/AuditBatchDetailPage'), 'AuditBatchDetail');
 const Analytics = lazyNamed(() => import('../../../pages/analytics/ui/AnalyticsPage'), 'Analytics');
 const CallSettingsPage = lazyNamed(() => import('../../../pages/call-settings/ui/CallSettingsPage'), 'CallSettingsPage');
+const TestingPage = lazyNamed(() => import('../../../pages/testing/ui/TestingPage'), 'TestingPage');
 const InternalAnalyticsPage = lazyNamed(() => import('../../../pages/internal-analytics/ui/InternalAnalyticsPage'), 'InternalAnalyticsPage');
 const DictionariesPage = lazyNamed(() => import('../../../pages/dictionaries/ui/DictionariesPage'), 'DictionariesPage');
 const Settings = lazyNamed(() => import('../../../pages/settings/ui/SettingsPage'), 'Settings');
@@ -87,6 +94,9 @@ export type SystemLayoutProps = {
 };
 
 export function SystemLayout({ summary, voice, loadingSummary, role, dealerDealershipId = null, accountId = null, profileName, onRoleChange, onLogout, allowedRoles }: SystemLayoutProps) {
+  const auth = useUnit($auth);
+  const canViewUnassignedCalls = auth.status === 'authenticated' && Boolean(auth.user.unassignedCallsAccess?.view);
+  const { devMode } = useDevMode(role);
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -95,7 +105,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   const selectedDealershipId = route.dealershipId || null;
   const activeTab = role === 'dealer' && route.tab === 'companies' && selectedDealershipId
     ? 'dealer-companies'
-    : normalizeTabForRole(route.tab, role);
+    : normalizeTabForRole(route.tab, role, devMode);
   const selectedEmployeeId = route.employeeId || null;
   const selectedAuditId = route.auditId || null;
   const selectedBatchDetailId = route.batchId || null;
@@ -156,6 +166,12 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   };
 
   const [audits, setAudits] = useState<AuditItem[]>([]);
+  const [auditRevision, setAuditRevision] = useState(0);
+  useEffect(() => {
+    const refresh = () => setAuditRevision((value) => value + 1);
+    window.addEventListener(AUDITS_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(AUDITS_CHANGED_EVENT, refresh);
+  }, []);
   const [auditsLoading, setAuditsLoading] = useState(true);
   const [timeSeries, setTimeSeries] = useState<TimeSeriesPoint[]>([]);
   const [callBatches, setCallBatches] = useState<CallBatchListItem[]>([]);
@@ -272,7 +288,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
     return () => {
       cancelled = true;
     };
-  }, [role, activeTab, shouldLoadAuditData, isDealerAudits]);
+  }, [role, activeTab, shouldLoadAuditData, isDealerAudits, auditRevision]);
 
   useEffect(() => {
     if (!isSuperOrCompany) return;
@@ -294,9 +310,10 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   }, [isSuperOrCompany]);
 
   useEffect(() => {
-    if (isTabAllowedForRole(activeTab, role)) return;
+    if (isTabAllowedForRole(route.tab, role, devMode)
+      || (role === 'dealer' && route.tab === 'companies' && selectedDealershipId)) return;
     navigate(tabToPath(getDefaultTab(role)), { replace: true });
-  }, [activeTab, navigate, role]);
+  }, [route.tab, selectedDealershipId, devMode, navigate, role]);
 
   useEffect(() => {
     if (role === 'dealer' && selectedBatchDetailId) {
@@ -355,7 +372,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   useEffect(() => {
     if (!accountId) return;
     trackProductEvent('page_viewed', { route: location.pathname });
-  }, [accountId, location.pathname]);
+  }, [accountId, location.pathname, role]);
 
   useEffect(() => {
     if (!accountId) return;
@@ -367,9 +384,9 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   useEffect(() => {
     if (!accountId) return;
     if (selectedEmployeeId) {
-      trackProductEvent('manager_viewed', {
+      trackProductEvent('employee_viewed', {
         route: location.pathname,
-        targetType: 'manager',
+        targetType: 'employee',
         targetId: selectedEmployeeId,
       });
     }
@@ -378,13 +395,17 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   useEffect(() => {
     if (!accountId) return;
     if (selectedDealershipId) {
-      trackProductEvent('dealership_viewed', {
+      trackProductEvent('branch_viewed', {
         route: location.pathname,
-        targetType: 'dealership',
+        targetType: 'branch',
         targetId: selectedDealershipId,
       });
     }
   }, [accountId, location.pathname, selectedDealershipId]);
+
+  useEffect(() => {
+    if (accountId && selectedHoldingId) trackProductEvent('company_viewed', { targetType: 'company', targetId: selectedHoldingId });
+  }, [accountId, selectedHoldingId]);
 
   useEffect(() => {
     if (!mobileNavOpen || !isMobileAdminNav) return;
@@ -398,6 +419,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   };
 
   const sidebarProps = {
+    canViewUnassignedCalls,
     activeTab,
     role,
     profileName,
@@ -408,6 +430,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
   };
 
   return (
+    <DevModeRoleContext.Provider value={role}>
     <div className={`super-admin-app theme-brutal${trainerSessionActive ? ' super-admin-app--trainer-focus' : ''}${hasActiveBatch ? ' super-admin-app--active-batch' : ''}`}>
       {!trainerSessionActive && !isMobileAdminNav && (
         <AdminSidebar {...sidebarProps} onTab={handleTabChange} />
@@ -461,6 +484,9 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
             </StatusNotice>
           )}
 
+          {activeTab === 'unassigned-calls' && (canViewUnassignedCalls
+            ? <UnassignedCallsPage /> : <StatusNotice>Нет доступа к нераспределённым звонкам.</StatusNotice>)}
+
           {/* ── Super / Company role content ── */}
           {isSuperOrCompany && (
             <>
@@ -469,6 +495,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
                   loading={loadingSummary}
                 />
               )}
+              {activeTab === 'billing' && role === 'super' && <BillingPage />}
               {activeTab === 'holdings' && role === 'super' && (
                 <HoldingsPage
                   holdingId={selectedHoldingId}
@@ -559,6 +586,7 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
                 <Audits
                   audits={audits}
                   loading={auditsLoading}
+                  onDeleted={(id) => setAudits((items) => items.filter((item) => item.id !== id))}
                 />
               )}
               {activeTab === 'audits' && !selectedAuditId && selectedBatchDetailId && (
@@ -598,6 +626,9 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
               )}
               {activeTab === 'callSettings' && (
                 <CallSettingsPage />
+              )}
+              {activeTab === 'testing' && role === 'super' && devMode && (
+                <TestingPage />
               )}
               {activeTab === 'internalAnalytics' && role === 'super' && (
                 <InternalAnalyticsPage />
@@ -681,5 +712,6 @@ export function SystemLayout({ summary, voice, loadingSummary, role, dealerDeale
       </main>
       <SupportWidget />
     </div>
+    </DevModeRoleContext.Provider>
   );
 }

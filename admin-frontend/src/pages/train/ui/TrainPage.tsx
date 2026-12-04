@@ -1,3 +1,4 @@
+import { trackProductEvent } from '../../../shared/analytics/productAnalytics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router';
@@ -15,6 +16,7 @@ import {
   type TrainerProfile,
   type TrainerScenario,
   type TrainerSessionSummary,
+  type TrainerTurnTimings,
 } from '../../../shared/api/trainer';
 import type { AuditDetailItem } from '../../../shared/api/adminPanel';
 import { buildTrainerSessionPath, parseAdminPath } from '../../../shared/routing/adminRoutes';
@@ -38,6 +40,7 @@ type ChatMessage = {
   durationSec?: number | null;
   textFallback?: string;
   autoPlay?: boolean;
+  timings?: TrainerTurnTimings;
 };
 
 const difficultyLabels: Record<string, string> = {
@@ -912,6 +915,21 @@ function AudioBubble(props: { message: ChatMessage; onPlayed?: () => void }) {
       ) : (
         <div className="train-voice-pending">{props.message.textFallback || 'Голосовое сообщение'}</div>
       )}
+      {props.message.role === 'client' && props.message.timings && (
+        <details className="train-voice-timings">
+          <summary>Подготовка ответа: {((props.message.timings.roundTripMs ?? props.message.timings.totalMs) / 1000).toFixed(1)} с</summary>
+          {([
+            ['initializationMs', 'Подготовка сессии'],
+            ['sttMs', 'Распознавание'],
+            ['textMs', 'Ответ агента'],
+            ['ttsMs', 'Озвучка целиком'],
+            ['persistenceMs', 'Сохранение'],
+            ['transferAndParsingMs', 'Передача и разбор ответа'],
+          ] as const).map(([key, label]) => props.message.timings?.[key] != null
+            ? <div key={key}>{label}: {props.message.timings[key]} мс</div>
+            : null)}
+        </details>
+      )}
     </div>
   );
 }
@@ -940,6 +958,7 @@ function SessionPreview(props: {
         durationSec: turn.durationSec ?? estimateDurationFromAudioUrl(audioDataUrl(turn.audioBase64, turn.audioMimeType)),
         textFallback: turn.text || (turn.role === 'client' ? 'Сообщение клиента' : 'Сообщение менеджера'),
         autoPlay: props.session.status === 'in_progress' && index === lastClientIndex,
+        timings: turn.timings,
       }));
     }
     const first = props.initialMessage;
@@ -978,8 +997,14 @@ function SessionPreview(props: {
   const recordStartedAtRef = useRef(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const finishAbortRef = useRef<AbortController | null>(null);
+  const pendingVoiceRequestsRef = useRef(0);
+  const nextMessageIdRef = useRef(1);
+  const activeSessionIdRef = useRef(props.session.id);
+  const recordingActiveRef = useRef(false);
 
   useEffect(() => () => {
+    activeSessionIdRef.current = '';
+    recordingActiveRef.current = false;
     processorRef.current?.disconnect();
     sourceRef.current?.disconnect();
     audioContextRef.current?.close().catch(() => {});
@@ -988,7 +1013,22 @@ function SessionPreview(props: {
   }, []);
 
   useEffect(() => {
+    if (!ended) return;
+    recordingActiveRef.current = false;
+    processorRef.current?.disconnect();
+    sourceRef.current?.disconnect();
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    audioContextRef.current?.close().catch(() => {});
+    processorRef.current = null; sourceRef.current = null; streamRef.current = null; audioContextRef.current = null;
+    pcmChunksRef.current = [];
+    setRecording(false);
+  }, [ended]);
+
+  useEffect(() => {
     setMessages(buildInitialMessages());
+    activeSessionIdRef.current = props.session.id;
+    pendingVoiceRequestsRef.current = 0;
+    nextMessageIdRef.current = 1;
     const isEnded = props.session.status === 'completed' || props.session.status === 'failed';
     setEnded(isEnded);
     setCompletionPhase(isEnded ? (props.session.reportReady ? 'ready' : 'report') : 'idle');
@@ -1070,12 +1110,15 @@ function SessionPreview(props: {
     managerAudioUrl: string;
   }) {
     const managerAudioUrl = params.managerAudioUrl;
-    const idBase = messages.length ? messages[messages.length - 1].id + 1 : 1;
+    const sessionId = props.session.id;
+    const idBase = Math.max(nextMessageIdRef.current, messages.length ? Math.max(...messages.map((message) => message.id)) + 1 : 1);
+    nextMessageIdRef.current = idBase + 2;
     setMessages((prev) => [
       ...prev,
       { id: idBase, role: 'manager', audioUrl: managerAudioUrl, durationSec: params.durationSec },
       { id: idBase + 1, role: 'client', audioUrl: null, textFallback: 'Клиент отвечает...' },
     ]);
+    pendingVoiceRequestsRef.current += 1;
     setSending(true);
     setError(null);
     try {
@@ -1084,6 +1127,11 @@ function SessionPreview(props: {
         mimeType: params.mimeType,
         durationSec: params.durationSec,
       });
+      if (activeSessionIdRef.current !== sessionId) return;
+      if (data.superseded) {
+        setMessages((prev) => prev.filter((message) => message.id !== idBase + 1));
+        return; // The latest accepted correction owns the single client reply.
+      }
       const clientAudioUrl = audioDataUrl(data.audioBase64, data.audioMimeType);
       setMessages((prev) => prev.map((message) => message.id === idBase + 1
         ? {
@@ -1092,7 +1140,8 @@ function SessionPreview(props: {
           audioUrl: clientAudioUrl,
           durationSec: clientAudioUrl ? estimateDurationFromAudioUrl(clientAudioUrl) : null,
           textFallback: data.clientMessage,
-          autoPlay: Boolean(clientAudioUrl),
+          autoPlay: Boolean(clientAudioUrl) && !recordingActiveRef.current,
+          timings: data.timings,
         }
         : message));
       if (data.endConversation) {
@@ -1101,14 +1150,19 @@ function SessionPreview(props: {
         props.onSessionUpdate(data.session);
       }
     } catch (sendError) {
+      if (activeSessionIdRef.current !== sessionId) return;
       setMessages((prev) => prev.filter((message) => message.id !== idBase + 1));
       setError(sendError instanceof Error ? sendError.message : 'Не удалось отправить голосовое сообщение.');
     } finally {
-      setSending(false);
+      if (activeSessionIdRef.current === sessionId) {
+        pendingVoiceRequestsRef.current = Math.max(0, pendingVoiceRequestsRef.current - 1);
+        setSending(pendingVoiceRequestsRef.current > 0);
+      }
     }
   }
 
   async function stopPcmRecording() {
+    recordingActiveRef.current = false;
     const audioContext = audioContextRef.current;
     processorRef.current?.disconnect();
     sourceRef.current?.disconnect();
@@ -1148,7 +1202,7 @@ function SessionPreview(props: {
       await stopPcmRecording();
       return;
     }
-    if (sending || ended || !dialogReady) return;
+    if (ended || leaving || !dialogReady) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
@@ -1173,6 +1227,8 @@ function SessionPreview(props: {
       audioContextRef.current = audioContext;
       sourceRef.current = source;
       processorRef.current = processor;
+      messagesEndRef.current?.closest('.train-chat-shell')?.querySelectorAll<HTMLAudioElement>('audio').forEach((audio) => audio.pause());
+      recordingActiveRef.current = true;
       setRecording(true);
       setError(null);
     } catch (recordError) {
@@ -1283,9 +1339,9 @@ function SessionPreview(props: {
             )}
             <button
               className={`train-record-button ${recording ? 'train-record-button-active' : ''}`}
-              title={dialogReady ? 'Записать голосовое сообщение' : 'Дождитесь подключения клиента'}
-              aria-label={dialogReady ? 'Записать голосовое сообщение' : 'Дождитесь подключения клиента'}
-              disabled={sending || leaving || !dialogReady}
+              title={dialogReady ? sending ? 'Уточнить предыдущую реплику голосовым' : 'Записать голосовое сообщение' : 'Дождитесь подключения клиента'}
+              aria-label={dialogReady ? sending ? 'Уточнить предыдущую реплику голосовым' : 'Записать голосовое сообщение' : 'Дождитесь подключения клиента'}
+              disabled={leaving || !dialogReady}
               onClick={toggleRecording}
             >
               <span className="train-record-button-core" />
@@ -1383,6 +1439,7 @@ export function TrainPage(props: { embedded?: boolean }) {
         fetchTrainerHistory(),
       ]);
       setProfile(profileData);
+      if (!options?.silent) trackProductEvent('trainer_opened', { targetType: 'employee', targetId: profileData.employeeId });
       setScenarios(scenarioData);
       setHistory(historyData);
       setSelectedScenarioId((current) => current || scenarioData[0]?.id || '');

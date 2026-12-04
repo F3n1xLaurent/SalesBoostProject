@@ -37,7 +37,7 @@ COPY prisma ./prisma/
 RUN npx prisma generate
 
 # Build TypeScript + admin frontend
-COPY tsconfig.json ./
+COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src/
 COPY public ./public/
 COPY data ./data/
@@ -52,7 +52,7 @@ RUN npm prune --omit=dev --ignore-scripts && npm cache clean --force
 
 FROM node:20-slim AS production
 
-RUN apt-get update -y && apt-get install -y openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ffmpeg && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -69,7 +69,9 @@ COPY --chmod=755 scripts/docker-entrypoint.sh /usr/local/bin/salesboost-entrypoi
 
 # The application runs without root privileges. /data is the persistent SQLite
 # mount; /app/tmp is used for short-lived Telegram voice downloads.
-RUN mkdir -p /data /app/tmp /app/storage/recordings /app/storage/support-attachments && chown -R node:node /app /data
+RUN mkdir -p /data /app/tmp /app/storage/recordings /app/storage/support-attachments /app/storage/voice-realtime /app/storage/voice-pipecat \
+    && chown -R node:node /app /data \
+    && chmod 700 /app/storage/voice-realtime /app/storage/voice-pipecat
 
 ENV NODE_ENV=production
 EXPOSE 3000

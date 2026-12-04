@@ -2,6 +2,7 @@ export type AdminRole = 'super' | 'company' | 'dealer' | 'staff';
 
 export type AdminTab =
   | 'dashboard'
+  | 'billing'
   | 'holdings'
   | 'companies'
   | 'dealershipDirections'
@@ -11,9 +12,11 @@ export type AdminTab =
   | 'users'
   | 'autodealers'
   | 'audits'
+  | 'unassigned-calls'
   | 'analytics'
   | 'callSettings'
   | 'internalAnalytics'
+  | 'testing'
   | 'dictionaries'
   | 'settings'
   | 'dealer-companies'

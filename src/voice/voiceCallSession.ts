@@ -4,6 +4,7 @@
  */
 
 import { prisma } from '../db';
+import { wasVoiceAuditDeleted } from '../audits/deletedAudit';
 import { compatibleChatTemperature, openai } from '../lib/openaiClient';
 import { config } from '../config';
 import { getRecordByCallId, markCallConnected, type TranscriptTurn } from './callHistory';
@@ -24,10 +25,18 @@ import {
 } from './voxCallOutcome';
 import { sanitizeTranscriptTurns } from './transcriptSanitizer';
 import { prepareTranscriptForAnalysis } from './analysisTranscript';
+import { loadCallReportScenarioContext } from './callReportContext';
+import { assessCallReportEligibility } from './callReportEligibility';
 import { filterUnreliableManagerTurns } from './transcriptReliability';
 import { attributeCallToIntroducedManager } from './callManagerAttribution';
 import * as Sentry from '@sentry/node';
-import { recordProductEvent, type ProductEventProperty } from '../analytics/productAnalytics';
+import { recordCallEvent as recordCallProductEvent } from '../analytics/callEvents';
+import { flushProductionRealtimeState } from './productionRealtimeState';
+import { finishProductionCallPlanTelephony } from './callPlanTelephony';
+import { readPipecatState } from './productionPipecat';
+import { assertAuditAnalyticsCurrent, updateAuditAnalyticsStage, withAuditAnalyticsProgress } from '../logic/auditAnalyticsProgress';
+import { saveCallAnalysisJob, runCallAnalysisJob } from './callAnalysisJobs';
+import { AnalysisStageTimeoutError, RECORDING_WAIT_TIMEOUT_MS, PLAN_CRITERIA_TIMEOUT_MS, withAnalysisStageDeadline } from '../logic/analysisExecution';
 
 const TRANSCRIPT_RETRY_DELAYS_MS = [2_000, 5_000] as const;
 
@@ -100,40 +109,6 @@ function extractAnalyticsEvaluationFields(evaluation: unknown): {
   };
 }
 
-function recordCallProductEvent(
-  callId: string,
-  eventName: 'call_check_completed' | 'call_processing_failed',
-  properties: Record<string, ProductEventProperty>,
-  occurredAt?: Date,
-): void {
-  void prisma.voiceCallSession.findUnique({
-    where: { callId },
-    select: {
-      source: true,
-      managerId: true,
-      dealershipId: true,
-      manager: { select: { accountId: true } },
-      dealership: { select: { holdingId: true } },
-    },
-  }).then((session) => {
-    if (!session || session.source === 'demo' || !session.managerId) return;
-    return recordProductEvent({
-      eventName,
-      accountId: session.manager?.accountId ?? null,
-      role: 'manager',
-      holdingId: session.dealership?.holdingId ?? null,
-      dealershipId: session.dealershipId,
-      managerId: session.managerId,
-      targetType: 'voice_call',
-      targetId: callId,
-      properties,
-      deduplicationKey: `${eventName}:${callId}:${String(properties.failure_stage ?? 'ready')}`,
-      occurredAt,
-    });
-  }).catch((error) => {
-    console.warn('[analytics] failed to record call event:', error instanceof Error ? error.message : error);
-  });
-}
 
 function clampNumber(value: unknown, min: number, max: number): number {
   const parsed = typeof value === 'number' && Number.isFinite(value) ? value : Number(value);
@@ -157,6 +132,7 @@ export async function recordVoiceCallConnected(payload: VoxWebhookPayload): Prom
     where: { callId },
     select: { startedAt: true, connectedAt: true, phoneNumberId: true },
   });
+  if (!existing && await wasVoiceAuditDeleted(prisma, callId)) return;
   if (existing?.connectedAt) return;
 
   const startedAt = existing?.startedAt ?? (record ? new Date(record.startedAt) : connectedAt);
@@ -230,7 +206,7 @@ function normalizePlanCriteriaEvaluation(value: unknown, definitions: PlanCriter
   };
 }
 
-async function evaluatePlanCriteria(callId: string, transcript: TranscriptTurn[]): Promise<unknown | null> {
+export async function evaluatePlanCriteria(callId: string, transcript: TranscriptTurn[]): Promise<unknown | null> {
   const planCall = await prisma.callPlanCall.findUnique({ where: { callId }, select: { criteriaJson: true, scriptId: true } });
   const session = planCall ? null : await prisma.voiceCallSession.findUnique({
     where: { callId },
@@ -277,14 +253,14 @@ async function evaluatePlanCriteria(callId: string, transcript: TranscriptTurn[]
     `Диалог:\n${transcript.map((turn) => `${turn.role === 'manager' ? 'Сотрудник' : 'Клиент'}: ${turn.text}`).join('\n')}`,
   ].join('\n');
   try {
-    const response = await openai.chat.completions.create({
+    const response = await withAnalysisStageDeadline('plan_criteria', PLAN_CRITERIA_TIMEOUT_MS, signal => openai.chat.completions.create({
       model: config.openaiChatModel,
       ...compatibleChatTemperature(config.openaiChatModel, 0.1),
       messages: [
         { role: 'system', content: 'Ты строгий оценщик продаж. Отвечай только валидным JSON.' },
         { role: 'user', content: prompt },
       ],
-    });
+    }, { timeout: PLAN_CRITERIA_TIMEOUT_MS, maxRetries: 0, signal }));
     const content = response.choices[0]?.message?.content || '';
     const jsonText = content.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
     return normalizePlanCriteriaEvaluation(JSON.parse(jsonText), meaningfulCriteria);
@@ -324,6 +300,7 @@ async function syncCallPlanCallFromSession(callId: string, patch: {
     : sanitizeTranscriptTurns(patch.transcript);
   const phoneNumberSource = await resolvePhoneNumberSourceSnapshot(existing.phone, existing.phoneNumberTypeId);
   const analyticsFields = extractAnalyticsEvaluationFields(patch.evaluation);
+  const sessionContext = await prisma.voiceCallSession.findUnique({ where: { callId }, select: { caseContextJson: true } });
   await prisma.callPlanCall.update({
     where: { callId },
     data: {
@@ -347,15 +324,16 @@ async function syncCallPlanCallFromSession(callId: string, patch: {
     data: {
       source: 'scheduled',
       planId: existing.planId,
-      managerId: existing.employeeId,
+      // Shared-number attribution is set at creation and changed only by attribution flows.
+      // A report finishing later must preserve a supervisor's assignment.
+      managerId: existing.targetKind === 'dealership' ? undefined : existing.employeeId,
       dealershipId: existing.dealershipId,
-      attributionType: existing.employeeId
-        ? 'manager'
-        : existing.targetKind === 'dealership' ? 'dealership' : 'manager',
+      attributionType: existing.targetKind === 'dealership' ? undefined : 'manager',
       ...phoneNumberSource,
       dimensionsJson: analyticsFields.dimensionsJson,
       checklistResultsJson: analyticsFields.checklistResultsJson,
       caseContextJson: JSON.stringify({
+        ...safeJsonParse<Record<string, unknown>>(sessionContext?.caseContextJson, {}),
         planId: existing.planId,
         scriptId: existing.scriptId,
         profileId: existing.profileId,
@@ -370,7 +348,21 @@ async function syncCallPlanCallFromSession(callId: string, patch: {
 /**
  * Called when Vox sends event (e.g. disconnected). Persists session and runs evaluation if we have transcript.
  */
-export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Promise<void> {
+const activeFinalizations = new Map<string, Promise<void>>();
+export const isVoiceCallFinalizing = (callId: string) => activeFinalizations.has(callId);
+
+export function finalizeVoiceCallSession(payload: VoxWebhookPayload, options: { restart?: boolean } = {}): Promise<void> {
+  const callId = payload.call_id;
+  if (!callId) return finalizeVoiceCallSessionOnce(payload, options);
+  const active = activeFinalizations.get(callId);
+  if (active && !options.restart) return active;
+  const task = finalizeVoiceCallSessionOnce(payload, options)
+    .finally(() => { if (activeFinalizations.get(callId) === task) activeFinalizations.delete(callId); });
+  activeFinalizations.set(callId, task);
+  return task;
+}
+
+async function finalizeVoiceCallSessionOnce(payload: VoxWebhookPayload, options: { restart?: boolean } = {}): Promise<void> {
   const callId = payload.call_id;
   const event = (normalizeVoxWebhookEvent(payload.event) || 'disconnected') as VoxWebhookEvent;
 
@@ -397,8 +389,62 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
       originalTranscriptJson: true,
       ivrDetected: true,
       ivrPathJson: true,
+      scenario: true,
+      endedAt: true,
+      evaluationJson: true,
+      totalScore: true,
+      outcome: true,
+      failureReason: true,
     },
   });
+  if (!existingSession && await wasVoiceAuditDeleted(prisma, callId)) return;
+  // Replayed lifecycle deliveries must not reset a finished report or charge
+  // for another evaluation. Failed/incomplete processing can still be retried.
+  if (existingSession?.endedAt && existingSession.evaluationJson) {
+    // A prior attempt may have saved the report but failed to mirror it into
+    // the plan. Repair that link without paying for another evaluation.
+    await syncCallPlanCallFromSession(callId, {
+      outcome: existingSession.outcome, endedAt: existingSession.endedAt,
+      transcript: safeJsonParse<TranscriptTurn[]>(existingSession.transcriptJson, []),
+      evaluation: safeJsonParse<unknown>(existingSession.evaluationJson, null),
+      totalScore: existingSession.totalScore, failureReason: existingSession.failureReason,
+    });
+    return;
+  }
+  if (existingSession?.scenario === 'pipecat') {
+    const snapshot = await readPipecatState(callId);
+    if (snapshot) {
+      if (snapshot.connectedAt && !existingSession.connectedAt) {
+        await recordVoiceCallConnected({ call_id: callId, to: snapshot.to, ts: snapshot.connectedAt });
+        existingSession.connectedAt = new Date(snapshot.connectedAt);
+      }
+      payload = { ...payload, transcript: snapshot.transcript.length ? snapshot.transcript : payload.transcript,
+        ivr: payload.ivr || snapshot.ivrDetected,
+        ivr_path: snapshot.ivrPath?.length ? snapshot.ivrPath : payload.ivr_path,
+        vox_session_id: snapshot.voxSessionId ?? payload.vox_session_id,
+        recording_started: snapshot.recordingStarted || payload.recording_started === true };
+    }
+  }
+  if (existingSession?.scenario === 'openai_realtime') {
+    await finishProductionCallPlanTelephony(callId, event, payload.ts ?? new Date().toISOString());
+    const durable = await flushProductionRealtimeState(callId);
+    if (durable) {
+      payload = { ...payload,
+        transcript: durable.snapshot.transcript.length ? durable.snapshot.transcript : payload.transcript,
+        ivr: payload.ivr || durable.snapshot.ivrDetected,
+        ivr_path: Array.isArray(payload.ivr_path) && payload.ivr_path.length ? payload.ivr_path : durable.snapshot.ivrPath,
+        recording_started: payload.recording_started === true || ['pending', 'processing', 'ready'].includes(existingSession.recordingStatus ?? ''),
+      };
+      await prisma.voiceCallSession.update({ where: { callId }, data: {
+        caseContextJson: JSON.stringify({ ...safeJsonParse<Record<string, unknown>>(existingSession.caseContextJson, {}),
+          realtime: { model: durable.snapshot.model, voice: durable.snapshot.voice, metrics: durable.snapshot.metrics,
+            tools: durable.snapshot.tools, errors: durable.snapshot.errors,
+            usage: durable.snapshot.usage,
+            conversationFlow: durable.snapshot.conversationFlow,
+            turns: durable.snapshot.transcript.map((turn) => ({ role: turn.role, at: turn.at, metrics: turn.metrics })) } }),
+      } });
+    }
+  }
   const to = String(payload.to ?? existingSession?.to ?? record?.to ?? '').trim();
   if (!to) {
     console.warn('[voice/session] finalizeVoiceCallSession: phone is unavailable', { callId });
@@ -453,7 +499,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
   // 1) Save session immediately so admin shows "Processing..." right after hangup
   const initialTranscript = payloadTranscript.length > 0
     ? payloadTranscript
-    : sanitizeTranscriptTurns(record?.transcript ?? []);
+    : sanitizeTranscriptTurns(record?.transcript?.length ? record.transcript : safeJsonParse<TranscriptTurn[]>(existingSession?.transcriptJson, []));
   const outcome = resolveVoxCallOutcome(event, {
     connected: connectedAt != null,
     transcriptTurns: initialTranscript.length,
@@ -461,6 +507,23 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
     code: payload.details?.code,
   });
   const unavailable = isUnavailableCallOutcome(outcome);
+  const unavailableReason = unavailable
+    ? outcome === 'busy' ? 'Недозвон: абонент занят.'
+      : outcome === 'no_answer' ? 'Недозвон: абонент не ответил или отклонил вызов.'
+        : outcome === 'cancelled' ? 'Недозвон: вызов отменён.'
+          : `Недозвон: не удалось установить соединение${payload.details?.reason ? ` (${String(payload.details.reason).slice(0, 120)})` : ''}.`
+    : null;
+  // Persist the call input before waiting for an analytics slot. Memory-only
+  // transcripts and the original end time must survive an app restart.
+  const analysisJob = unavailable ? null : await saveCallAnalysisJob(callId, {
+    ...payload, call_id: callId, to: toNormalized, event, ts: endedAt.toISOString(),
+    transcript: initialTranscript,
+    vox_session_id: resolvedVoxSessionId ?? undefined,
+    recording_started: recordingStarted, ivr: ivrDetected, ivr_path: ivrPath,
+  }, options.restart === true);
+  // A repeated webhook must not overwrite the outcome classified by a
+  // completed analysis (including a confirmed busy line or voicemail).
+  if (!unavailable && !analysisJob) return;
   console.log('[voice/session] finalize start', {
     callId,
     event,
@@ -490,7 +553,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
         transcriptJson: JSON.stringify(initialTranscript),
         evaluationJson: null,
         totalScore: null,
-        failureReason: null,
+        failureReason: unavailableReason,
         voxSessionId: resolvedVoxSessionId != null ? String(resolvedVoxSessionId) : null,
         recordingStatus: recordingStarted ? 'pending' : null,
         ivrDetected,
@@ -507,7 +570,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
         transcriptJson: existingSession?.originalTranscriptJson ? undefined : JSON.stringify(initialTranscript),
         evaluationJson: unavailable ? null : undefined,
         totalScore: unavailable ? null : undefined,
-        failureReason: unavailable ? null : undefined,
+        failureReason: unavailable ? unavailableReason : undefined,
         voxSessionId: resolvedVoxSessionId != null ? String(resolvedVoxSessionId) : undefined,
         recordingStatus: nextRecordingStatus,
         ivrDetected: ivrDetected || undefined,
@@ -518,7 +581,10 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
   } catch (err) {
     console.error('[voice/session] initial upsert error:', err instanceof Error ? err.message : err);
   }
+  recordCallProductEvent(callId, 'call_attempted', {}, startedAt);
+  recordCallProductEvent(callId, 'call_ended', {}, endedAt);
   let recordingTask: Promise<void> | null = null;
+  const prepareRecording = async () => {
   if (recordingStarted) {
     if (existingSession?.recordingStatus === 'ready') {
       // Duplicate final webhook: keep the already downloaded recording untouched.
@@ -529,6 +595,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
       console.error(`Voximplant recording failed call_id=${callId} error=vox_session_id is missing`);
     }
   }
+  };
   if (outcome === 'failed') {
     recordCallProductEvent(callId, 'call_processing_failed', { failure_stage: 'call', outcome }, endedAt);
     Sentry.captureMessage('Voice call failed before processing', {
@@ -541,10 +608,11 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
     outcome,
     endedAt,
     transcript: initialTranscript,
-    ...(unavailable ? { evaluation: null, totalScore: null, failureReason: null } : {}),
+    ...(unavailable ? { evaluation: null, totalScore: null, failureReason: unavailableReason } : {}),
   });
 
   if (unavailable) {
+    await prepareRecording();
     console.info('[voice/session] unavailable call; transcript and evaluation skipped', {
       callId,
       event,
@@ -552,6 +620,10 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
     });
     return;
   }
+
+  if (!analysisJob) return;
+  return withAuditAnalyticsProgress(`voice:${callId}`, 'transcription', () => runCallAnalysisJob(analysisJob, async () => {
+  await prepareRecording();
 
   // 2) If transcript is missing/incomplete but we have vox_session_id (realtime_pure),
   // retry the Voximplant log because it can take a few seconds to finalize.
@@ -574,6 +646,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
       });
       try {
         const { transcript: rawLogTranscript, error: voxLogError } = await getTranscriptFromVoxLog(resolvedVoxSessionId);
+        assertAuditAnalyticsCurrent();
         const logTranscript = sanitizeTranscriptTurns(rawLogTranscript);
         if (logTranscript.length > transcript.length) {
           transcript = logTranscript;
@@ -592,6 +665,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
           error: voxLogError ?? null,
         });
       } catch (err) {
+        assertAuditAnalyticsCurrent();
         console.warn('[voice/session] getTranscriptFromVoxLog attempt failed', {
           callId,
           sessionId: resolvedVoxSessionId,
@@ -605,13 +679,26 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
   // The Vox webhook arrives before the stereo recording has finished uploading.
   // Wait in this background finalizer, never in the HTTP response, before scoring.
   if (!existingSession?.originalTranscriptJson && transcript.length >= 2) {
-    if (recordingTask) await recordingTask;
+    if (recordingTask) {
+      try {
+        await withAnalysisStageDeadline('recording_wait', RECORDING_WAIT_TIMEOUT_MS, () => recordingTask!);
+      } catch (error) {
+        if (!(error instanceof AnalysisStageTimeoutError)) throw error;
+        assertAuditAnalyticsCurrent();
+        // Recording download continues independently. Keep the original ASR
+        // and its reliability review; a late file must not rewrite this report.
+        await prisma.voiceCallSession.update({ where: { callId }, data: {
+          retranscriptionJson: JSON.stringify({ status: 'skipped', model: CALL_RETRANSCRIPTION_MODEL, reason: 'recording_wait_timeout' }),
+        } });
+      }
+    }
     const recording = await prisma.voiceCallSession.findUnique({
       where: { callId }, select: { recordingStatus: true },
     });
     if (recording?.recordingStatus === 'ready') {
       try {
         const reviewed = await retranscribeCallRecording(getCallRecordingFilePath(callId), transcript);
+        assertAuditAnalyticsCurrent();
         if (reviewed) {
           originalTranscriptForReview = transcript;
           await prisma.voiceCallSession.update({
@@ -631,12 +718,19 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
           });
         }
       } catch (error) {
+        assertAuditAnalyticsCurrent();
+        recordCallProductEvent(callId, 'call_processing_failed', { failure_stage: 'transcription', outcome }, endedAt);
+        Sentry.captureException(error, { tags: { failure_stage: 'transcription' }, extra: { callId } });
         console.warn('[voice/session] recording retranscription failed; original ASR retained', {
           callId, error: error instanceof Error ? error.message : String(error),
+          errorType: error instanceof Error ? error.constructor.name : null,
+          causeCode: String((error as { cause?: { code?: unknown } })?.cause?.code ?? '').slice(0, 80) || null,
         });
         await prisma.voiceCallSession.update({
           where: { callId },
-          data: { retranscriptionJson: JSON.stringify({ status: 'failed', model: CALL_RETRANSCRIPTION_MODEL }) },
+          data: { retranscriptionJson: JSON.stringify({ status: 'failed', model: CALL_RETRANSCRIPTION_MODEL,
+            errorType: error instanceof Error ? error.constructor.name : null,
+            errorCode: String((error as { cause?: { code?: unknown } })?.cause?.code ?? '').slice(0, 80) || null }) },
         }).catch(() => undefined);
       }
     }
@@ -644,36 +738,24 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
 
   console.log('[voice/session] transcript', { callId, source: transcriptSource, turns: transcript.length });
 
-  if (transcript.length < 2) {
-    const reason =
-      transcript.length === 0
-        // ? 'Transcript unavailable: webhook payload empty and Vox log returned no transcript.'
-        ? 'Ошибка. Не найдена транскрипция звонка.'
-        : `Transcript too short for evaluation: ${transcript.length} turn(s).`;
-    console.warn('[voice/session] transcript insufficient', { callId, source: transcriptSource, reason });
-    recordCallProductEvent(callId, 'call_processing_failed', {
-      failure_stage: 'transcription',
-      outcome,
-      transcript_turns: transcript.length,
-    }, endedAt);
-    Sentry.captureMessage('Voice call transcript unavailable', {
-      level: 'warning',
-      tags: { failure_stage: 'transcription' },
-      extra: { callId, outcome, transcriptSource, transcriptTurns: transcript.length },
+  assertAuditAnalyticsCurrent();
+  const eligibility = assessCallReportEligibility(transcript, { ivrDetected });
+  if (!eligibility.eligible) {
+    const skippedOutcome = eligibility.outcome ?? outcome;
+    await prisma.voiceCallSession.update({
+      where: { callId },
+      data: { outcome: skippedOutcome, transcriptJson: JSON.stringify(transcript), evaluationJson: null,
+        totalScore: null, dimensionsJson: null, checklistResultsJson: null, failureReason: eligibility.reason },
     });
-    try {
-      await prisma.voiceCallSession.update({
-        where: { callId },
-        data: { failureReason: reason.slice(0, 200) },
-      });
-      await syncCallPlanCallFromSession(callId, { outcome, endedAt, transcript, failureReason: reason.slice(0, 200) });
-    } catch (err) {
-      console.warn('[voice/session] failed to save transcript failureReason:', err instanceof Error ? err.message : err);
-    }
+    await syncCallPlanCallFromSession(callId, {
+      outcome: skippedOutcome, endedAt, transcript, evaluation: null, totalScore: null, failureReason: eligibility.reason,
+    });
+    console.info('[voice/session] report skipped', { callId, outcome: skippedOutcome, reason: eligibility.reason });
     return;
   }
 
   // 3) Run evaluation (can take time) and update session when ready
+  let processingStage: 'evaluation' | 'report' = 'evaluation';
   try {
     const analysisTranscriptResult = prepareTranscriptForAnalysis(transcript, { ivrDetected });
     const analysisTranscript = filterUnreliableManagerTurns(analysisTranscriptResult.transcript);
@@ -736,6 +818,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
       earlyFail: false,
       behaviorSignals: [],
       scenarioContext: evaluationScenarioContext,
+      reviewUncertainAsr: !originalTranscriptForReview && !existingSession?.originalTranscriptJson,
       transcriptionAlternatives: originalAnalysisTranscript?.length === analysisTranscript.length
         ? analysisTranscript.flatMap((turn, index) => {
           const original = originalAnalysisTranscript?.[index];
@@ -746,6 +829,7 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
         : undefined,
       evaluationChecklist,
     });
+    assertAuditAnalyticsCurrent();
     console.log('[voice/session] evaluation base done', { callId, ms: elapsedMs(evaluationStartedAt) });
 
     // ---- Extended call summary (team-summary style) + per-answer improvements ----
@@ -753,14 +837,19 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
     let replyImprovements: unknown = null;
     let unifiedCallReport: unknown = null;
     let planCriteria: unknown = null;
+    let reportFailure: unknown = null;
+    processingStage = 'report';
+    updateAuditAnalyticsStage('report');
+    const criteriaPromise = evaluatePlanCriteria(callId, analysisTranscript);
     try {
       const checklist = Array.isArray((evaluation as any).checklist) ? (evaluation as any).checklist : [];
       const issues = Array.isArray((evaluation as any).issues) ? (evaluation as any).issues : [];
       const recommendations = Array.isArray((evaluation as any).recommendations) ? (evaluation as any).recommendations : [];
       const dimensionScores = (evaluation as any).dimension_scores ?? null;
       const analyticsStartedAt = performance.now();
-      const [analyticsBundle, criteria] = await Promise.all([
-        generateCallAnalyticsBundle({
+      planCriteria = await criteriaPromise;
+      const reportScenarioContext = await loadCallReportScenarioContext(callId, existingSession?.caseContextJson ?? null) ?? evaluationScenarioContext;
+      const analyticsBundle = await generateCallAnalyticsBundle({
           transcript: analysisTranscript,
           outcome,
           totalScore: evaluation.overall_score_0_100 ?? null,
@@ -770,20 +859,21 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
             checklist,
             issues,
             recommendations,
+            plan_criteria: planCriteria,
           },
-          scenarioContext: evaluationScenarioContext,
-        }),
-        evaluatePlanCriteria(callId, analysisTranscript),
-      ]);
+          scenarioContext: reportScenarioContext,
+        });
       callSummary = analyticsBundle.callSummary;
       replyImprovements = analyticsBundle.replyImprovements;
       unifiedCallReport = analyticsBundle.unifiedCallReport;
-      planCriteria = criteria;
+      if (!unifiedCallReport) throw new Error('EMPTY_UNIFIED_CALL_REPORT');
       console.log('[voice/session] analytics bundle done', { callId, ms: elapsedMs(analyticsStartedAt) });
     } catch (err) {
+      assertAuditAnalyticsCurrent();
+      reportFailure = err;
       console.warn('[voice/session] analytics bundle generation failed:', err instanceof Error ? err.message : err);
       const criteriaStartedAt = performance.now();
-      planCriteria = await evaluatePlanCriteria(callId, analysisTranscript);
+      planCriteria = await criteriaPromise;
       console.log('[voice/session] plan criteria done after bundle failure', { callId, ms: elapsedMs(criteriaStartedAt) });
     }
 
@@ -797,15 +887,18 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
     const evaluationForPlan = JSON.parse(evaluationJson);
     const analyticsFields = extractAnalyticsEvaluationFields(evaluationForPlan);
     const totalScore = evaluation.overall_score_0_100 ?? null;
+    const reportFailureReason = reportFailure ? `REPORT_GENERATION_FAILED: ${reportFailure instanceof Error ? reportFailure.message : String(reportFailure)}`.slice(0, 200) : null;
 
+    assertAuditAnalyticsCurrent();
     await prisma.voiceCallSession.update({
       where: { callId },
       data: {
         evaluationJson,
+        ...(unifiedCallReport ? { reportCheckpointJson: null } : {}),
         dimensionsJson: analyticsFields.dimensionsJson,
         checklistResultsJson: analyticsFields.checklistResultsJson,
         totalScore,
-        failureReason: null,
+        failureReason: reportFailureReason,
       },
     });
     await syncCallPlanCallFromSession(callId, {
@@ -814,19 +907,22 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
       transcript,
       evaluation: evaluationForPlan,
       totalScore,
-      failureReason: null,
+      failureReason: reportFailureReason,
     });
     console.log('[voice/session] evaluation saved', { callId, totalScore });
     recordCallProductEvent(callId, 'call_check_completed', {
       outcome,
       score: totalScore,
     }, endedAt);
+    if (reportFailure) throw reportFailure;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    try { assertAuditAnalyticsCurrent(); } catch { return; }
+    const detail = err instanceof Error ? err.message : String(err);
+    const msg = processingStage === 'report' ? `REPORT_GENERATION_FAILED: ${detail}` : detail;
     console.error('[voice/session] evaluateSessionV2 error:', msg);
-    recordCallProductEvent(callId, 'call_processing_failed', { failure_stage: 'evaluation', outcome }, endedAt);
+    recordCallProductEvent(callId, 'call_processing_failed', { failure_stage: processingStage, outcome }, endedAt);
     Sentry.captureException(err, {
-      tags: { failure_stage: 'evaluation' },
+      tags: { failure_stage: processingStage },
       extra: { callId, outcome },
     });
     try {
@@ -835,6 +931,8 @@ export async function finalizeVoiceCallSession(payload: VoxWebhookPayload): Prom
         data: { failureReason: msg.slice(0, 200) },
       });
       await syncCallPlanCallFromSession(callId, { outcome, endedAt, transcript, failureReason: msg.slice(0, 200) });
-    } catch (_) {}
+    } catch (persistenceError) { console.error('[voice/session] failure persistence failed:', persistenceError instanceof Error ? persistenceError.message : persistenceError); }
+    throw err;
   }
+  }));
 }

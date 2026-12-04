@@ -1,19 +1,28 @@
 import { config } from '../config';
 import { prisma } from '../db';
-import { compatibleChatTemperature, openai } from '../lib/openaiClient';
+import { compatibleChatTemperature } from '../lib/openaiClient';
+import { REPORT_QUALITY_RULES } from './reportQualityRules';
+import { requestReportJson } from './reportGeneration';
+import { withReportGenerationBudget } from './reportExecution';
+import { savedReportDraft, saveReportDraft, withReportCheckpoint } from './reportCheckpoint';
 import type { CallSummary, ReplyImprovement } from './callSummary';
 import type { TranscriptTurn } from './callHistory';
 import {
   DEFAULT_CALL_REPORT_PROBLEMS,
   getCallReportProblemCatalog,
+  withReportProblemVariants,
 } from './problemCatalog';
 import {
   ensureRecommendationFindingCoverage,
   normalizeUnifiedCallReport,
-  ensureFindingBetterExamples,
+  ensureReportExampleQuality,
+  ensureReportDialogCoverage,
+  finalizeGeneratedReport,
+  requireCompleteReportExamples,
   UNIFIED_REPORT_CATEGORIES,
   unifiedVerdict,
   type UnifiedCallReport,
+  completeGeneratedUnifiedCallReport,
 } from './unifiedCallReport';
 
 type EvaluationInput = {
@@ -22,6 +31,7 @@ type EvaluationInput = {
   checklist?: unknown;
   issues?: unknown;
   recommendations?: unknown[];
+  plan_criteria?: unknown;
 };
 
 type AnalyticsBundle = {
@@ -34,7 +44,15 @@ function asText(value: unknown): string {
   return String(value ?? '').trim();
 }
 
-export async function generateCallAnalyticsBundle(input: {
+export async function generateCallAnalyticsBundle(input: Parameters<typeof generateCallAnalyticsBundleWithinBudget>[0]): Promise<AnalyticsBundle> {
+  return withReportCheckpoint(input, effective => withReportGenerationBudget(async () => {
+    const draft = savedReportDraft();
+    if (draft) return { callSummary: null, replyImprovements: null, unifiedCallReport: await completeGeneratedUnifiedCallReport(draft, effective) };
+    return generateCallAnalyticsBundleWithinBudget(effective);
+  }));
+}
+
+async function generateCallAnalyticsBundleWithinBudget(input: {
   transcript: TranscriptTurn[];
   outcome: string | null;
   totalScore: number | null;
@@ -47,7 +65,7 @@ export async function generateCallAnalyticsBundle(input: {
   const checklist = Array.isArray(input.evaluation.checklist) ? input.evaluation.checklist : [];
   const issues = Array.isArray(input.evaluation.issues) ? input.evaluation.issues : [];
   const recommendations = Array.isArray(input.evaluation.recommendations) ? input.evaluation.recommendations : [];
-  const catalog = await getCallReportProblemCatalog(prisma);
+  const catalog = withReportProblemVariants(await getCallReportProblemCatalog(prisma));
   const problemCatalog = catalog
     .map((problem, index) => `${index + 1}. ${problem.category} — ${problem.title}`)
     .join('\n');
@@ -59,6 +77,7 @@ export async function generateCallAnalyticsBundle(input: {
     'Сформируй компактный единый отчёт по звонку тайного покупателя. Верни ТОЛЬКО валидный JSON.',
     '',
     'Общие правила:',
+    REPORT_QUALITY_RULES,
     '- Все пользовательские тексты строго на русском.',
     '- Слово «менеджер» во всех аналитических формулировках согласуй только в мужском роде: «менеджер представился», «назвал», «ответил», независимо от пола или голоса сотрудника.',
     '- Логика скоринга уже рассчитана, не переоценивай с нуля.',
@@ -97,12 +116,12 @@ export async function generateCallAnalyticsBundle(input: {
     '- Заголовок, comment, quote и betterExample одной keyFinding должны описывать одну и ту же проблему. Не объединяй имя клиента и уточнение его запроса в одной находке.',
     '- Не добавляй проблему «Не уточнил / не подтвердил имя клиента», если менеджер спросил «Как вас зовут?» или «Как я могу к вам обращаться?».',
     '- В keyFindings.comment и keyFindings.betterExample используй универсальную формулировку «название компании», а не «название автосалона».',
-    '- Для каждой keyFinding обязательно сформируй betterExample: готовую реплику менеджера, которая устраняет именно это замечание. Если конкретных данных недостаточно, используй нейтральный уточняющий вопрос без выдуманных фактов.',
-    '- dialog не должен повторять текст реплик: верни только элементы с mark/comment в том же количестве и порядке, что исходный диалог.',
+    '- Для каждой normal/negative реплики сформируй ОДИН полный betterExample в dialog, устраняющий ВСЕ относящиеся к ней замечания. В keyFindings оставь betterExample пустой строкой: при сборке отчёта туда копируется проверенный пример из dialog. Не повторяй одинаковый текст примера в JSON несколько раз. Не выдумывай неизвестные факты.',
+    '- dialog не должен повторять текст реплик: верни только элементы с mark/comment/betterExample в том же количестве и порядке, что исходный диалог.',
     '- Для реплики клиента mark=null и comment=null.',
-    '- Для реплики менеджера mark: positive | normal | negative, comment короткий, до 90 символов.',
-    '- Для mark=normal или mark=negative comment обязателен и конкретно объясняет пометку. Без объяснения ставь mark=null.',
-    '- betterExample добавляй только для mark=negative и только если он явно устраняет указанную проблему. Используй лишь факты, известные к моменту этой реплики; не используй сведения клиента из более поздних реплик. Если безопасного улучшения нет или это простое перефразирование, верни null.',
+    '- Для содержательной реплики менеджера mark: positive | normal | negative; comment отражает выполненное и пробел, не только ошибку. Для отдельной проверки связи mark=null и нейтральный comment.',
+    '- Для КАЖДОЙ реплики менеджера, включая positive, comment обязателен: конкретно объясни выполненное действие и/или пробел.',
+    '- Для normal/negative сформируй единый полный betterExample, исправляющий замечания. Для positive — null. Не используй сведения клиента из более поздних реплик.',
     '- keyFindings: все подтверждённые существенные ошибки, обычно 2-5 пунктов, максимум 8. Перед возвратом JSON сверь их с summary, categories, weaknesses и recommendations.',
     '- strengths/weaknesses/recommendations: по 2-4 коротких пункта.',
     '',
@@ -122,46 +141,49 @@ export async function generateCallAnalyticsBundle(input: {
         category: catalog[0]?.category ?? 'Контакт',
         quote: '...',
         comment: '...',
-        betterExample: '...',
+        betterExample: '',
       }],
       dialog: input.transcript.map((turn) => ({
         mark: turn.role === 'manager' ? 'normal' : null,
         comment: turn.role === 'manager' ? '...' : null,
+        betterExample: turn.role === 'manager' ? 'полный улучшенный ответ для normal/negative; для positive null' : null,
       })),
       recommendations: [{ text: '...', category: 'Контакт', problemTitle: catalog[0]?.title ?? DEFAULT_CALL_REPORT_PROBLEMS[0].title }],
     }, null, 2),
   ].join('\n');
 
-  const response = await openai.chat.completions.create({
+  const parsed = await requestReportJson({
     model: config.openaiChatModel,
     messages: [
       {
         role: 'system',
-        content: 'Ты строгий аналитик качества продаж. Отвечай только валидным JSON по заданной схеме.',
+        content: 'Ты последовательный аналитик качества продаж, применяющий единую шкалу по смыслу и контексту. Отвечай только валидным JSON по заданной схеме.',
       },
       { role: 'user', content: prompt },
     ],
     response_format: { type: 'json_object' },
     ...compatibleChatTemperature(config.openaiChatModel, 0.25),
-    max_completion_tokens: 2200,
   });
 
-  const content = response.choices[0]?.message?.content?.trim();
-  if (!content) throw new Error('Empty call analytics bundle response');
-  const parsed = JSON.parse(content) as Record<string, unknown>;
   const unifiedCallReport = normalizeUnifiedCallReport(
     parsed,
-    { totalScore, transcript: input.transcript, source: 'call', evaluation: input.evaluation },
+    { totalScore, transcript: input.transcript, source: 'call', evaluation: input.evaluation,
+      dimensionScores: input.evaluation.dimension_scores as Record<string, number> | undefined, scenarioContext: input.scenarioContext },
     catalog,
   );
   const coveredReport = unifiedCallReport
-    ? await ensureRecommendationFindingCoverage(unifiedCallReport, input.transcript, catalog, input.evaluation)
+    ? await ensureRecommendationFindingCoverage(unifiedCallReport, input.transcript, catalog, input.evaluation, input.scenarioContext)
     : null;
+  if (coveredReport) await saveReportDraft(coveredReport);
+  const annotatedReport = coveredReport ? await ensureReportDialogCoverage(coveredReport, input.transcript, input.evaluation) : null;
+  if (annotatedReport) await saveReportDraft(annotatedReport);
+  const checkedReport = annotatedReport ? await ensureReportExampleQuality(annotatedReport, input.transcript, input.scenarioContext) : null;
+  if (checkedReport) await saveReportDraft(checkedReport);
   return {
     callSummary: null,
     replyImprovements: null,
-    unifiedCallReport: coveredReport
-      ? await ensureFindingBetterExamples(coveredReport, input.transcript, input.scenarioContext)
+    unifiedCallReport: checkedReport
+      ? finalizeGeneratedReport(requireCompleteReportExamples(checkedReport))
       : null,
   };
 }

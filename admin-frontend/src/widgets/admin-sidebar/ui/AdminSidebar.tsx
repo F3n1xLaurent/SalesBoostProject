@@ -1,8 +1,10 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import type { AdminRole, AdminTab } from '../../../entities/session/model/types';
-import { getDefaultTab } from '../../../shared/routing/adminRoutes';
+import { getDefaultTab, isTabAllowedForRole } from '../../../shared/routing/adminRoutes';
+import { useDevMode } from '../../../entities/session/model/useDevMode';
 import { LetsIcon } from '../../../shared/ui/icons/LetsIcon';
 import { SalsaLogo } from '../../../shared/ui/logo/SalsaLogo';
+import { DevModeSwitch } from './DevModeSwitch';
 
 export type { AdminRole };
 
@@ -50,14 +52,18 @@ function buildNav(main: NavItem[], secondary: NavItem[]): NavEntry[] {
 const SUPER_NAV: NavEntry[] = [
   ...buildNav(SUPER_NAV_MAIN, SUPER_NAV_SECONDARY),
   { type: 'separator' },
+  { id: 'billing', label: 'Биллинг', icon: 'wallet' },
   { id: 'internalAnalytics', label: 'Внутренняя аналитика', icon: 'chart' },
+  { id: 'testing', label: 'Тестирование', icon: 'flask-light' },
   { id: 'dictionaries', label: 'Справочники', icon: 'book-open' },
 ];
 
-const COMPANY_NAV: NavEntry[] = buildNav(
-  SUPER_NAV_MAIN.filter((item) => item.id !== 'holdings'),
-  SUPER_NAV_SECONDARY.filter((item) => item.id !== 'typesNumbers'),
-);
+const COMPANY_NAV: NavEntry[] = [
+  ...buildNav(
+    SUPER_NAV_MAIN.filter((item) => item.id !== 'holdings'),
+    SUPER_NAV_SECONDARY.filter((item) => item.id !== 'typesNumbers'),
+  ),
+];
 
 const DEALER_NAV: NavItem[] = [
   { id: 'dealer-companies', label: 'Дашборд', icon: 'chart' },
@@ -79,6 +85,7 @@ type Props = {
   hasActiveBatch?: boolean;
   onLogout: () => void;
   allowedRoles: AdminRole[];
+  canViewUnassignedCalls?: boolean;
   className?: string;
   isDrawer?: boolean;
 };
@@ -92,10 +99,12 @@ export function AdminSidebar({
   hasActiveBatch = false,
   onLogout,
   allowedRoles,
+  canViewUnassignedCalls = false,
   className,
   isDrawer = false,
 }: Props) {
   const [profileOpen, setProfileOpen] = useState(false);
+  const { devMode } = useDevMode(role);
   const profileRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -110,11 +119,12 @@ export function AdminSidebar({
   }, [profileOpen]);
 
   const navItems = useMemo(() => {
-    if (role === 'dealer') return DEALER_NAV;
-    if (role === 'staff') return STAFF_NAV;
-    if (role === 'company') return COMPANY_NAV;
-    return SUPER_NAV;
-  }, [role]);
+    const base = role === 'dealer' ? DEALER_NAV : role === 'staff' ? STAFF_NAV : role === 'company' ? COMPANY_NAV
+      : SUPER_NAV.filter((item) => 'type' in item || isTabAllowedForRole(item.id, role, devMode));
+    return canViewUnassignedCalls
+      ? [...base, { id: 'unassigned-calls' as AdminTab, label: 'Нераспределённые звонки', icon: 'phone' }]
+      : base;
+  }, [role, devMode, canViewUnassignedCalls]);
 
   const profileInitials = useMemo(() => getProfileInitials(profileName), [profileName]);
 
@@ -207,6 +217,8 @@ export function AdminSidebar({
                 </button>
               ))}
             </div>
+
+            <DevModeSwitch role={role} />
 
             <button
               type="button"
