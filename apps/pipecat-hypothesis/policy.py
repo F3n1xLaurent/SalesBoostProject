@@ -13,6 +13,7 @@ PROVIDERS = {"openai": "gpt-realtime-2.1", "openai_mini": "gpt-realtime-2.1-mini
 REALTIME_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 SUSTAINED_MS = 850
 SEMANTIC_HANDOFF_MS = 1600
+OPENING_HANDOFF_MS = 3500
 
 
 def sustained_interruption_ms(session):
@@ -22,17 +23,23 @@ def sustained_interruption_ms(session):
     return max(configured,SEMANTIC_HANDOFF_MS) if getattr(session,'dialogue_mode',None)=='semantic' else configured
 
 
-def is_audio_handoff_cue(text: str, duration_ms: float, name: str = '') -> bool:
+def is_audio_handoff_cue(text: str, duration_ms: float, name: str = '', max_duration_ms: float = SEMANTIC_HANDOFF_MS) -> bool:
     """Only a complete, brief invitation to continue, with no extra request."""
-    if not 0<=duration_ms<SEMANTIC_HANDOFF_MS:return False
+    if not 0<=duration_ms<max_duration_ms:return False
     value=' '.join(re.findall(r'\w+',text.casefold()))
     address=' '.join(re.findall(r'\w+',name.casefold()))
     if address:
         value=re.sub(r'^(да )?'+re.escape(address)+r'\s+',r'\1',value)
         if value.endswith(' '+address):value=value[:-len(address)-1]
     return bool(re.fullmatch(r'(?:алло|hello|hallo|(?:да )?(?:продолжайте|говорите)(?: пожалуйста)?'
-        r'|(?:да )?(?:я )?(?:вас )?слушаю(?: вас)?|(?:извините|простите)(?: пожалуйста)?(?: что)? перебил[а]?'
+        r'|(?:да )?(?:я )?(?:вас )?слушаю(?: вас)?(?: говорите(?: пожалуйста)?)?|(?:извините|простите)(?: пожалуйста)?(?: что)? перебил[а]?'
         r'|(?:так )?(?:давайте )?(?:отличный|хороший) вопрос)',value))
+
+
+def is_opening_handoff_cue(text: str, duration_ms: float, name: str = '') -> bool:
+    if '?' in text:return False
+    text=re.sub(r'\s+дилерский\s+центр[.!\s]*$','',text,flags=re.I)
+    return is_audio_handoff_cue(text,duration_ms,name,OPENING_HANDOFF_MS)
 
 
 def realtime_transcription_config(model=REALTIME_TRANSCRIPTION_MODEL):

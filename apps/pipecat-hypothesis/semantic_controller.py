@@ -22,10 +22,10 @@ from line_gate import LineGate,greeting_only,company_greeting_only,announces_tra
 from breath import BreathCue
 from fragment_recovery import FragmentRecovery
 from first_contact import FirstContact
-from policy import is_introductory_greeting,is_courtesy_fragment,is_receipt_only,is_connection_check,SUSTAINED_MS,is_audio_handoff_cue,sustained_interruption_ms
+from policy import is_introductory_greeting,is_courtesy_fragment,is_receipt_only,is_connection_check,SUSTAINED_MS,is_audio_handoff_cue,is_opening_handoff_cue,sustained_interruption_ms
 from plan_context import plan_need,selected_subject,subject_scope,target_location,call_purpose,spoken_subject,catalogue_subject_fallback,omit_spoken_generation
 
-SEMANTIC_VERSION='semantic-75'
+SEMANTIC_VERSION='semantic-80'
 
 
 class SemanticController(DialogueController):
@@ -56,6 +56,7 @@ class SemanticController(DialogueController):
         self.unanswered_clarifications=set()
         self.fragment_recovery=FragmentRecovery(self)
         self.continuation_quiet_seconds=.6;self.interruption_resume_wait=1.
+        self.status_handoff_seconds=2.5
         self.continuation_resume_epoch=None
         self.native_completions=set()
         self.subject_details={}
@@ -77,7 +78,8 @@ class SemanticController(DialogueController):
         self.texts['questions_left']='Да, ещё кое-что уточню.'
         self.texts['questions_done']='Нет, вопросов больше нет, спасибо.'
         self.texts['questions_answered']='Да, спасибо, вы на всё ответили.'
-        for key in ('questions_left','questions_done','questions_answered'):
+        self.texts['vehicle_questions_answered']='Да, по автомобилю всё понятно, спасибо.'
+        for key in ('questions_left','questions_done','questions_answered','vehicle_questions_answered'):
             self.clips[key]=await voice_clip(self.s,self.texts[key])
         self.texts['contact_same']='Да, последние цифры верные.'
         self.texts['contact_different']='Нет, последние цифры другие.'
@@ -159,8 +161,13 @@ class SemanticController(DialogueController):
             and is_introductory_greeting(text,turn.duration_ms,self.s.evidence.memory.name))
 
     def ignores_audio_handoff_cue(self,text,turn):
+        opening=(turn.question or {}).get('topic')==self.opening_topic and turn.question_audio_sending
         return bool(self.line.can_speak and turn.overlap and not turn.interrupted
-            and self.s.playback.busy and is_audio_handoff_cue(text,turn.duration_ms,self.s.evidence.memory.name))
+            and self.s.playback.busy and (is_audio_handoff_cue(text,turn.duration_ms,self.s.evidence.memory.name)
+                or opening and is_opening_handoff_cue(text,turn.duration_ms,self.s.evidence.memory.name)))
+
+    def opening_handoff_partial(self,text,turn):
+        return self.early_opening_overlap(turn) and is_opening_handoff_cue(text,0,self.s.evidence.memory.name)
 
     def early_opening_overlap(self,turn):
         question=turn.question or {}
@@ -1369,8 +1376,12 @@ class SemanticController(DialogueController):
             else:
                 complete=all(self.answers.get(key,{}).get('status')=='answered' for key in required)
                 key='questions_answered' if meaning['question_status']=='sufficiency' and complete else 'questions_done'
+                handoff=(key=='questions_answered' and not self.visit_confirmed and call_purpose(self.s)=='purchase')
+                if handoff:key='vehicle_questions_answered'
                 identifier=await self.speak(key,repeat_reason='requested_question_status')
-                if identifier:self.continue_after_playback(identifier,'advance',text,epoch,batch)
+                if identifier:
+                    self.continue_after_playback(identifier,'advance',text,epoch,batch,
+                        quiet_seconds=self.status_handoff_seconds if handoff else None)
             return
         passive_ack=(control=='continue' and affirmative(current) and not action and not supplied and not response_seen
             and not any(meaning.get(key) for key in ('name','name_confirmation','subject','other_questions','next_question','question_recall')))

@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { prisma } from '../db';
 import { runImport } from '../imports/importManagement';
 import { pickImportedSampleForScript } from '../voice/callSettingsManagement';
+import { openai } from '../lib/openaiClient';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -103,5 +104,35 @@ it('preserves the previous selection when an import is cancelled', async () => {
     vi.spyOn(prisma.importRun, 'findUnique').mockResolvedValue({ status: 'cancelled' } as any);
     expect((await runImport('source')).status).toBe('cancelled');
     expect(await db.importedItem.findFirst({ where: { externalId: 'old' } })).toMatchObject({ isActive: true });
+  });
+});
+
+it('reuses the persisted description template across runs without AI calls and preserves item IDs', async () => {
+  await fixture(async (db, feed) => {
+    const ai = vi.spyOn(openai.chat.completions, 'create');
+    await db.importSource.update({ where: { id: 'source' }, data: { aiConfigJson: JSON.stringify({
+      entityType: 'car', externalIdField: 'id', titleFields: ['brand', 'model'],
+      descriptionFields: [], importantFields: [], ignoredFields: [], fieldLabels: {},
+      descriptionTemplate: { version: 1, entityLabel: 'Автомобиль', fields: [
+        { field: 'price', label: 'Цена', mode: 'value', unitField: 'currency' },
+        { field: 'photos', label: 'Фото', mode: 'presence' },
+      ] },
+    }) } });
+    feed([{ id: 'one', brand: 'Geely', model: 'Coolray', price: 2964990, currency: 'RUR', photos: ['https://example.test/one'] },
+      { id: 'two', brand: 'Toyota', model: 'RAV4', price: 3500000, currency: 'RUB', photos: [] }]);
+    expect((await runImport('source')).status).toBe('success');
+    const original = await db.importedItem.findFirstOrThrow({ where: { externalId: 'one' } });
+    expect(original.description).toBe('Geely Coolray\nЦена: 2\u00a0964\u00a0990 ₽\nФото: есть');
+    expect((await db.importedItem.findFirstOrThrow({ where: { externalId: 'two' } })).description)
+      .toBe('Toyota RAV4\nЦена: 3\u00a0500\u00a0000 ₽');
+    feed([{ id: 'one', brand: 'Geely', model: 'Coolray', price: 2900000, currency: 'RUR', photos: [] }]);
+    expect((await runImport('source')).status).toBe('success');
+    const updated = await db.importedItem.findUniqueOrThrow({ where: { id: original.id } });
+    expect(updated.description).toBe('Geely Coolray\nЦена: 2\u00a0900\u00a0000 ₽');
+    // A structural change requires an explicit template refresh, never per-record AI.
+    feed([{ id: 'one', brand: 'Geely', renamedModel: 'Coolray' }]);
+    expect(await runImport('source')).toMatchObject({ status: 'error', errorMessage: expect.stringContaining('Структура источника изменилась') });
+    expect(await db.importedItem.findUnique({ where: { id: original.id } })).toMatchObject({ isActive: true, description: updated.description });
+    expect(ai).not.toHaveBeenCalled();
   });
 });

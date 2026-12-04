@@ -59,8 +59,8 @@ describe('import tag catalogue shared by data filters and call scripts', () => {
   });
 });
 
-describe('import rule tags survive supplementary AI tagging', () => {
-  it.each([{ aiTags: [] }, { aiTags: ['Авто'] }])('keeps deterministic tags when AI returns $aiTags', async ({ aiTags }) => {
+describe('import rules run locally without per-item AI tagging', () => {
+  it('keeps all deterministic tags without sending imported items to AI', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ items: [{ id: 'external', name: 'Car', kind: 'car' }] }))));
     vi.spyOn(prisma.importSource, 'findUnique').mockResolvedValue({ id: 'source', url: 'https://example.test/feed.json',
       format: 'json', itemsPath: 'items', aiConfigJson: JSON.stringify({ entityType: 'car', externalIdField: 'id', titleFields: ['name'], descriptionFields: ['kind'], importantFields: [], ignoredFields: [], fieldLabels: {} }),
@@ -77,12 +77,12 @@ describe('import rule tags survive supplementary AI tagging', () => {
     vi.spyOn(prisma.importedItem, 'create').mockImplementation(async ({ data }: any) => (imported = { id: 'item', ...data }) as any);
     vi.spyOn(prisma.importedItem, 'findMany').mockImplementation(async () => [imported] as any);
     const update = vi.spyOn(prisma.importedItem, 'update').mockResolvedValue({} as any);
-    vi.spyOn(openai.chat.completions, 'create').mockResolvedValue({ choices: [{ message: {
-      content: JSON.stringify({ items: [{ itemId: 'item', tags: aiTags }] }),
-    } }] } as any);
+    const ai = vi.spyOn(openai.chat.completions, 'create');
     const result = await runImport('source');
     expect(result.errorMessage).toBeUndefined();
     expect(result.status).toBe('success');
-    expect(update).toHaveBeenCalledWith({ where: { id: 'item' }, data: { tagsJson: JSON.stringify(['Авто', 'Дополнительный']) } });
+    expect(imported.tagsJson).toBe(JSON.stringify(['Авто', 'Дополнительный']));
+    expect(update).not.toHaveBeenCalled();
+    expect(ai).not.toHaveBeenCalled();
   });
 });

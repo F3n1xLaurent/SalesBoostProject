@@ -118,7 +118,7 @@ export function confirmedTimeInDialog(turns: Array<{ role: string; content: stri
     const conditional = /(?:^|[\s,.!?])(?:если|возможно|наверное|постараюсь|попробую)(?=[\s,.!?]|$)|при\s+условии|может\s+быть/iu.test(turn.content);
     const acknowledgment = /(?:^|[\s,.!?])(?:да|хорошо|договорились|подходит|подтверждаю|жд[её]м|приеду|подъеду|отлично)(?=[\s,.!?]|$)/iu.test(turn.content);
     const questionAboutSlot = (turn.content.match(/[^.!?]*\?/gu) ?? []).some(question =>
-      /когда|во\s+сколько|како[йе]\s+(?:день|время)|(?:вам|тебе).{0,35}(?:удоб|подойд)|(?:можете|сможете).{0,35}(?:прие|подъе)|(?:ждать|ожидать)\s*\?/iu.test(question));
+      /когда|во\s+сколько|како[йе]\s+(?:день|время)|(?:вам|тебе).{0,35}(?:удоб|подойд)|(?:можете|сможете).{0,35}(?:прие|подъе)|(?:ждать|ожидать|подойд[её]т)\s*\?/iu.test(question));
     const leadingAcceptance = /^\s*(?:да|хорошо|отлично|договорились|подходит|подтверждаю)[,;.!]/iu.test(turn.content);
     const commitment = /(?:буду|будем)\s+(?:вас\s+(?:ждать|встречать)|(?:ждать|встречать)\s+вас)|(?:жд[её]м|ожидаем|встретим)\s+вас|(?:записал[аи]?|записываю|записываем|запишу|запишем)\s+вас/iu.test(turn.content);
     // A follow-up about name/contact/SMS does not negate acceptance of the
@@ -130,6 +130,12 @@ export function confirmedTimeInDialog(turns: Array<{ role: string; content: stri
     if (slot) {
       if (!pending || !sameVisitTime(pending.text, turn.content)) {
         confirmed = false;
+        pending = { role: turn.role, text: turn.content };
+      } else if (pending.role !== turn.role && questionAboutSlot && !rejected && !conditional
+        && /^\s*(?:(?:да|хорошо|отлично|тогда)[,.!\s]+)*(?:я\s+)?(?:могу|готов[а]?|планирую|хочу)\s+(?:приехать|подъехать)/iu.test(turn.content)) {
+        // A buyer can turn the same clock into their own concrete proposal.
+        // The seller's following acceptance must then be attributed to it.
+        // A mere quoted/checking repetition of the clock is not such an offer.
         pending = { role: turn.role, text: turn.content };
       }
       // Repeating the same clock doesn't change who proposed it. A later

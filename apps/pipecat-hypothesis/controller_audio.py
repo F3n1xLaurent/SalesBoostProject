@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import wave
 from array import array
+from speech_delivery import tts_delivery_text
 
 
 def quiet_clip(pcm):
@@ -30,7 +31,8 @@ class PreparedSpeechFrame(DataFrame):
 
 
 async def voice_clip(session,text):
-    key=hashlib.sha256(f"controller-v1|{session.tts_model}|{session.voice_id}|16000|{text}".encode()).hexdigest()
+    delivered=tts_delivery_text(text,session.tts_model)
+    key=hashlib.sha256(f"controller-v1|{session.tts_model}|{session.voice_id}|16000|{delivered}".encode()).hexdigest()
     root=Path(os.getenv("PIPECAT_LOG_DIR","/tmp"))/"controller-clips"
     root.mkdir(exist_ok=True,mode=0o700)
     path=root/(key+".wav")

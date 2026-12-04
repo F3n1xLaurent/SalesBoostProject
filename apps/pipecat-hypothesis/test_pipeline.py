@@ -69,6 +69,38 @@ class SerializerTests(unittest.IsolatedAsyncioTestCase):
         state,entered=self.manager_gate(kind='backchannel')
         self.assertIsNotNone(await asyncio.wait_for(self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1)),1))
 
+    async def test_call_1653_first_packet_waits_for_pending_transcript_then_cancels(self):
+        state,entered=self.manager_gate();state['speaking']=False
+        class Pending(dict):
+            def __bool__(self):entered.set();return bool(len(self))
+        pending=Pending({2:object()})
+        self.s.controller.llm=SimpleNamespace(stt_tasks=pending)
+        task=asyncio.create_task(self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1)))
+        try:
+            await asyncio.wait_for(entered.wait(),1)
+            self.ws.send_text.assert_not_awaited()
+            self.s.evidence.delivery.response('answer')['interrupted']=True;pending.clear()
+            self.assertIsNone(await asyncio.wait_for(task,1))
+            self.assertFalse(self.s.playback.pending)
+        finally:
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def test_first_packet_waits_while_a_transcript_is_being_dispatched(self):
+        state,entered=self.manager_gate();state['speaking']=False
+        def speaking():entered.set();return False
+        self.s.controller.manager_speaking=speaking
+        self.s.controller.llm=SimpleNamespace(transcript_processing=1)
+        task=asyncio.create_task(self.serializer.serialize(OutputAudioRawFrame(b'\0\1'*320,16000,1)))
+        try:
+            await asyncio.wait_for(entered.wait(),1)
+            self.ws.send_text.assert_not_awaited()
+            self.s.controller.llm.transcript_processing=0
+            self.assertIsNotNone(await asyncio.wait_for(task,1))
+        finally:
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
     async def test_paced_marker_preserves_filler_owner_when_transport_clones_pcm(self):
         e=self.s.evidence;e.current_response_id='previous-main'
         e.messages['bc']={'turn':2};e.delivery.contexts['ctx-bc']='bc'

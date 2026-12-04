@@ -258,6 +258,9 @@ const GENERIC_EXAMPLE_WORDS = new Set([
   'бюджет', 'важн', 'точн', 'понима',
   'чтоб', 'повседневн', 'ежедневн', 'удобн', 'комфортн', 'приятн', 'именно',
   'сначал', 'затем', 'после', 'перед', 'если', 'когда', 'потому',
+  // Enquiry verbs and ordinary sales connective wording carry no personal
+  // customer fact. Distinctive needs, financing, names and numbers still do.
+  'покупк', 'интересует', 'учет',
 ].flatMap(word => [word, wordStem(word)]));
 
 function wordStem(value: string): string {

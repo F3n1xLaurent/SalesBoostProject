@@ -41,13 +41,14 @@ from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from policy import OPENAI_PROVIDERS, PROVIDERS, SUSTAINED_MS, is_backchannel, is_overlap_fragment, REALTIME_TRANSCRIPTION_MODEL, realtime_transcription_config, unsupported_transcript_script
+from policy import OPENAI_PROVIDERS, PROVIDERS, SUSTAINED_MS, OPENING_HANDOFF_MS, is_backchannel, is_overlap_fragment, REALTIME_TRANSCRIPTION_MODEL, realtime_transcription_config, unsupported_transcript_script
 from input_quality import TurnAudio,InputQuality,suspicion
 from network import elevenlabs_proxy
 from gemini_provider import GEMINI_PROVIDERS, STT_INSTRUCTION, create_gemini_service
 from conversation import adapt_prompt, continuation_prefix
 from speech_filter import SpeechFilter
 from realtime_failure import RealtimeFailureNotice
+from speech_delivery import tts_delivery_text
 from conversation_tuning import ToolTurnBudget
 
 
@@ -106,7 +107,10 @@ class DialogueTTS(ElevenLabsDialogueTTSService):
         if evidence:
             evidence.event("tts_text_send_started", context_id=context_id,
                 response_id=evidence.delivery.contexts.get(context_id), characters=len(text))
-        await super()._send_text(text, context_id)
+        delivered=tts_delivery_text(text,getattr(self,'delivery_model',None))
+        await super()._send_text(delivered, context_id)
+        if evidence and delivered!=text:
+            evidence.event('tts_delivery_direction',context_id=context_id,direction='questioning')
         if evidence:
             evidence.event("tts_text_sent", context_id=context_id,
                 response_id=evidence.delivery.contexts.get(context_id), characters=len(text))
@@ -128,6 +132,7 @@ def create_tts(session):
     tts = DialogueTTS(api_key=os.environ["ELEVENLABS_API_KEY"], sample_rate=16000,
         settings=ElevenLabsDialogueTTSService.Settings(model=session.tts_model, voice=session.voice_id, language="ru", stability=0.5))
     tts.evidence = session.evidence
+    tts.delivery_model=session.tts_model
     tts.speech_mode = getattr(session, "speech_mode", "sentence")
     return tts
 
@@ -249,7 +254,11 @@ class VoxSerializer(FrameSerializer):
             kind=self.session.evidence.delivery.responses.get(owner,{}).get('kind')
             if controller and hasattr(controller,'manager_speaking') and kind not in ('backchannel','recovery'):
                 held=False
-                while controller.manager_speaking():
+                def pending_manager_input():
+                    llm=getattr(controller,'llm',None)
+                    return (controller.manager_speaking() or any(getattr(llm,key,None)
+                        for key in ('stt_tasks','quality_tasks','pending','items','transcript_processing')))
+                while pending_manager_input():
                     if (controller.unavailable()
                             or self.session.evidence.delivery.responses.get(owner,{}).get('interrupted')):
                         self.session.evidence.event('playback_start_cancelled',response_id=owner)
@@ -407,6 +416,8 @@ class Turn:
     question: dict | None = None
     question_audio_sending: bool = False
     playback_response_id: str | None = None
+    opening_handoff_prefix: bool = False
+    opening_handoff_deferred: bool = False
 
 
 class TurnMonitor(FrameProcessor):
@@ -441,6 +452,12 @@ class TurnMonitor(FrameProcessor):
         # Account for Silero's 200ms stop window so a short acknowledgement
         # followed by silence cannot trip the sustained-speech timer.
         await asyncio.sleep(self.interruption_ms / 1000 + 0.2)
+        controller=getattr(self.session,'controller',None)
+        if (self.segment_start is not None and self.session.playback.busy and self.turn.opening_handoff_prefix
+                and controller and hasattr(controller,'early_opening_overlap') and controller.early_opening_overlap(self.turn)):
+            self.turn.opening_handoff_deferred=True
+            self.session.evidence.event('barge_in_opening_handoff_deferred',source_turn=self.turn.number)
+            await asyncio.sleep(max(0,(OPENING_HANDOFF_MS-self.interruption_ms)/1000))
         if self.segment_start is not None:
             await self.confirm()
 
@@ -570,6 +587,7 @@ class GatedRealtime(OpenAIRealtimeLLMService):
         self.turn_audio=TurnAudio();self.input_quality=InputQuality(require_audio=bool(getattr(session,'production',False)))
         self.quality_tasks={};self.reviewed_items=set()
         self.pending_quality_result=None;self.latest_accepted_turn=-1
+        self.transcript_processing=0
         self.input_quality_closing=False
 
     def cancel_stt_watch(self,turn=None):
@@ -1278,6 +1296,10 @@ class GatedRealtime(OpenAIRealtimeLLMService):
         fragment = (self.partial_transcripts.get(evt.item_id, "") + evt.delta)[-1000:]
         self.partial_transcripts[evt.item_id] = fragment
         saved = self.items.get(evt.item_id)
+        controller=getattr(self.session,'controller',None)
+        partial_turn=saved[0] if saved else self.monitor.turn
+        if controller and hasattr(controller,'opening_handoff_partial') and partial_turn.number==self.monitor.turn.number:
+            self.monitor.turn.opening_handoff_prefix=controller.opening_handoff_partial(fragment,partial_turn)
         if (saved and saved[0].number == self.monitor.turn.number and saved[0].overlap
                 and not saved[0].interrupted and not self.connection_failed
                 and re.match(r"^\s*(?:стоп|подождите|постойте)(?:\W|$)", fragment, re.I)):
@@ -1404,6 +1426,13 @@ class GatedRealtime(OpenAIRealtimeLLMService):
             await self.dispatch_controller_input()
 
     async def accept_transcript(self,evt,turn,waiting):
+        self.transcript_processing+=1
+        try:
+            return await self._accept_transcript(evt,turn,waiting)
+        finally:
+            self.transcript_processing-=1
+
+    async def _accept_transcript(self,evt,turn,waiting):
         if evt.transcript.strip():
             self.latest_accepted_turn=max(self.latest_accepted_turn,turn.number)
             if self.pending_quality_result and self.pending_quality_result[0].number<=turn.number:self.pending_quality_result=None
@@ -2163,6 +2192,7 @@ async def probe_tts_service(model, voice, audio_path=None, text="Здравст�
 
     tts = tts_service or DialogueTTS(api_key=os.environ["ELEVENLABS_API_KEY"], sample_rate=16000,
         settings=ElevenLabsDialogueTTSService.Settings(model=model, voice=voice, language="ru", stability=0.5))
+    if isinstance(tts,DialogueTTS):tts.delivery_model=model
     worker = PipelineWorker(Pipeline([tts, Collector()]), params=PipelineParams(audio_out_sample_rate=16000),
         enable_rtvi=False, processor_unusable_policy=ProcessorUnusablePolicy.END)
     runner = WorkerRunner(handle_sigint=False)

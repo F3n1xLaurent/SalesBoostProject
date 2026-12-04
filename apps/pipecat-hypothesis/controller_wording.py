@@ -22,7 +22,7 @@ _KNOWN={question_key(original):spoken for originals,spoken in _PHRASINGS for ori
 
 def conversational_clause(text):
     # Only grammatical question starters are lowercased; names/acronyms remain.
-    return re.sub(r'^(Как(?:ой|ая|ое|ие)?|Сколько|Можно|Будет|Были|Есть|Актуальн(?:ый|ая|ое)|Возможн(?:о|а|ая|ый))\b',
+    return re.sub(r'^(Как(?:ой|ая|ое|ие)?|Сколько|Можно|Будет|Были|Есть|Цен[ау]|Актуальн(?:ый|ая|ое)|Возможн(?:о|а|ая|ый))\b',
                   lambda m:m[0].lower(),text)
 
 

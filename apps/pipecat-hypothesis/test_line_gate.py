@@ -75,6 +75,15 @@ class LocalLineTests(unittest.TestCase):
 
 
 class LineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_call_1643_connection_check_resumes_after_recorded_hold(self):
+        self.line.state='waiting_operator';self.line.ever_human=False
+        self.line.history=['Добро пожаловать. Пожалуйста, дождитесь ответа оператора.']
+        self.line.classify.return_value=('hold',None,False)
+        self.assertEqual(await self.line.route('Вас не слышно.',1,1),'human')
+        self.assertTrue(self.line.can_speak)
+        self.line.classify.assert_not_awaited()
+        self.c.serializer.send.assert_awaited_with({'customEvent':'control','action':'set_output_enabled','enabled':True})
+
     async def test_call_1623_we_will_wait_does_not_mute_a_confirmed_visit(self):
         self.line.state='live';self.line.ever_human=True
         self.line.classify.return_value=('hold',None,False)

@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 from turn_meaning import MODEL,pick,question
 from dialogue_topics import requests_customer_name
+from policy import is_connection_check
 
 
 def normalized(text):return ' '.join(text.casefold().replace('ё','е').split())
@@ -75,7 +76,7 @@ def local_type(text):
     if NOISE.search(value):return 'noise'
     if re.search(r'вы позвонили|вас приветствует|добро пожаловать|ваш звонок',value):return 'recording'
     if re.search(r'ассистент|помощник',value):return None
-    if LIVE.search(value) or greeting_only(value) or name_question_only(value):return 'human'
+    if LIVE.search(value) or greeting_only(value) or name_question_only(value) or is_connection_check(text):return 'human'
     return None
 
 

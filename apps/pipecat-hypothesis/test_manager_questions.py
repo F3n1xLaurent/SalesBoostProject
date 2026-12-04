@@ -209,7 +209,7 @@ class ManagerQuestionTests(unittest.IsolatedAsyncioTestCase):
         self.c.started = True
         self.c.answers = {key: {'status': 'answered'} for key in self.keys}
         await self.run_turn('Я ответила на все ваши вопросы?', question_status='sufficiency')
-        self.assertIn('на всё ответили', self.c.player.queue_frame.call_args.args[0].text)
+        self.assertIn('по автомобилю всё понятно', self.c.player.queue_frame.call_args.args[0].text)
 
     async def test_unknown_fact_does_not_become_a_positive_sufficiency_claim(self):
         self.c.started = True

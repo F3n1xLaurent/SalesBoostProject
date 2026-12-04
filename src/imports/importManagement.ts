@@ -5,6 +5,8 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { compatibleChatTemperature, openai } from '../lib/openaiClient';
 import { config } from '../config';
+import { inferImportConfig, normalizeDescriptionTemplate, renderDescriptionTemplate, withoutLinks,
+  type DescriptionTemplate } from './descriptionTemplate';
 
 type ImportFormat = 'json' | 'xml' | 'csv';
 type ImportStatus = 'active' | 'paused' | 'error';
@@ -31,6 +33,7 @@ type ImportAIConfig = {
   fieldLabels: Record<string, string>;
   importantFields: string[];
   ignoredFields: string[];
+  descriptionTemplate?: DescriptionTemplate;
 };
 
 type TagRule = {
@@ -70,10 +73,9 @@ const MAX_SOURCE_BYTES = 20_000_000;
 const MAX_SAMPLE_ITEMS = 10;
 const MAX_RUN_ITEMS = 500;
 const SOURCE_FETCH_TIMEOUT_MS = 30_000;
-const AI_CONFIG_TIMEOUT_MS = 15_000;
+const AI_CONFIG_TIMEOUT_MS = 30_000;
 const AI_TAG_RULE_TIMEOUT_MS = 8_000;
 const AI_TAG_RULES_TIMEOUT_MS = 15_000;
-const AI_AUTOTAG_TIMEOUT_MS = 15_000;
 const MAX_AI_AUTOTAG_ITEMS = 5;
 const MAX_GENERATED_TAG_RULES = 15;
 const IMPORT_SCHEDULER_INTERVAL_MS = 60_000;
@@ -528,6 +530,7 @@ function normalizeConfig(input: unknown, sampleItems: unknown[]): ImportAIConfig
     fieldLabels: raw.fieldLabels && typeof raw.fieldLabels === 'object' ? raw.fieldLabels as Record<string, string> : {},
     importantFields: pickFields(raw.importantFields, fields.slice(0, 10)),
     ignoredFields: pickFields(raw.ignoredFields, []),
+    ...(raw.descriptionTemplate ? { descriptionTemplate: normalizeDescriptionTemplate(raw.descriptionTemplate, fields) } : {}),
   };
 }
 
@@ -544,13 +547,14 @@ function uniqStrings(values: string[]): string[] {
 
 function buildTitle(item: unknown, config: ImportAIConfig): string {
   const flat = flattenObject(item);
-  const title = config.titleFields.map((field) => valueToText(flat[field])).filter(Boolean).join(' ');
-  return title || valueToText(Object.values(flat).find((value) => value != null)) || 'Без названия';
+  const title = config.titleFields.map((field) => config.descriptionTemplate ? withoutLinks(flat[field]) : valueToText(flat[field])).filter(Boolean).join(' ');
+  return title || (config.descriptionTemplate ? '' : valueToText(Object.values(flat).find((value) => value != null))) || 'Без названия';
 }
 
 function buildDescription(item: unknown, config: ImportAIConfig): string {
   const flat = flattenObject(item);
   const title = buildTitle(item, config);
+  if (config.descriptionTemplate) return renderDescriptionTemplate(title, flat, config.descriptionTemplate, config.titleFields);
   const fields = uniqStrings([
     ...config.importantFields,
     ...config.titleFields,
@@ -735,118 +739,6 @@ function limitRecordForPrompt(input: Record<string, unknown>, maxFields = 40): R
   return result;
 }
 
-function normalizeAiAutotagResult(
-  input: unknown,
-  allowedTags: Set<string>,
-  allowedItemIds: Set<string>,
-): Array<{ itemId: string; tags: string[] }> {
-  const rawItems = Array.isArray(input)
-    ? input
-    : input && typeof input === 'object' && Array.isArray((input as { items?: unknown }).items)
-      ? (input as { items: unknown[] }).items
-      : [];
-
-  return rawItems.map((entry) => {
-    const raw = entry && typeof entry === 'object' ? entry as { itemId?: unknown; id?: unknown; tags?: unknown } : {};
-    const itemId = parseString(raw.itemId) || parseString(raw.id);
-    if (!itemId || !allowedItemIds.has(itemId)) return null;
-    const tags = Array.isArray(raw.tags)
-      ? raw.tags.map((tag) => String(tag || '').trim()).filter((tag) => allowedTags.has(tag))
-      : [];
-    return { itemId, tags: uniqStrings(tags) };
-  }).filter(Boolean) as Array<{ itemId: string; tags: string[] }>;
-}
-
-async function applyAiAutotagsToImportedItems(importSourceId: string, itemIds: string[], rules: TagRule[]): Promise<number> {
-  const enabledRules = rules.filter((rule) => rule.enabled);
-  const targetIds = uniqStrings(itemIds).slice(0, MAX_AI_AUTOTAG_ITEMS);
-  if (targetIds.length === 0 || enabledRules.length === 0) return 0;
-
-  const items = await prisma.importedItem.findMany({
-    where: { importSourceId, id: { in: targetIds } },
-    orderBy: { updatedAt: 'desc' },
-    take: MAX_AI_AUTOTAG_ITEMS,
-  });
-  if (items.length === 0) return 0;
-
-  const allowedTags = new Set(enabledRules.map((rule) => rule.name));
-  const allowedItemIds = new Set(items.map((item) => item.id));
-  const requestId = createRequestId('import-autotag-ai');
-  const startedAt = Date.now();
-
-  try {
-    console.info(`[${requestId}] OpenAI request started: import autotagging`, {
-      provider: config.aiApiProvider,
-      baseURL: config.openaiBaseUrl || 'https://api.openai.com/v1',
-      model: config.openaiImportModel,
-      items: items.length,
-      rules: enabledRules.length,
-      proxyUsed: Boolean(config.httpsProxy && config.aiApiProvider !== 'proxyapi'),
-    });
-
-    const response = await withTimeout(
-      openai.chat.completions.create({
-        model: config.openaiImportModel,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: [
-              'Ты размечаешь импортированные элементы тегами по правилам.',
-              'Верни только JSON вида {"items":[{"itemId":"...","tags":["..."]}]}',
-              'Используй только имена тегов из rules[].name. Если правило не подходит, не добавляй тег.',
-              'Не придумывай новые теги и не меняй itemId.',
-            ].join(' '),
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              task: `Autotag up to ${MAX_AI_AUTOTAG_ITEMS} already imported items by the provided rules.`,
-              rules: enabledRules.map((rule) => ({
-                tag: rule.name,
-                condition: rule.condition,
-              })),
-              items: items.map((item) => ({
-                itemId: item.id,
-                title: item.title,
-                description: truncateText(item.description, 2500),
-                normalizedData: limitRecordForPrompt(safeJsonParse<Record<string, unknown>>(item.normalizedDataJson, {})),
-              })),
-            }).slice(0, 18000),
-          },
-        ],
-        ...compatibleChatTemperature(config.openaiImportModel, 0),
-        max_completion_tokens: 800,
-      }),
-      AI_AUTOTAG_TIMEOUT_MS,
-      `OpenAI import autotag request timed out after ${AI_AUTOTAG_TIMEOUT_MS}ms.`,
-    );
-
-    const parsed = JSON.parse(response.choices[0]?.message?.content || '{}');
-    const results = normalizeAiAutotagResult(parsed, allowedTags, allowedItemIds);
-    const deterministicTags = new Map(items.map(item => [item.id, safeJsonParse<string[]>(item.tagsJson, [])]));
-    await Promise.all(results.map((result) => prisma.importedItem.update({
-      where: { id: result.itemId },
-      data: { tagsJson: JSON.stringify(uniqStrings([...(deterministicTags.get(result.itemId) ?? []), ...result.tags])) },
-    })));
-    console.info(`[${requestId}] OpenAI request completed in ${Date.now() - startedAt}ms: import autotagging`, {
-      updatedItems: results.length,
-    });
-    return results.length;
-  } catch (error) {
-    console.warn(`[${requestId}] OpenAI request failed after ${Date.now() - startedAt}ms: import autotagging`, {
-      endpoint: 'import run autotagging',
-      openaiRequest: 'chat.completions.create',
-      provider: config.aiApiProvider,
-      baseURL: config.openaiBaseUrl || 'https://api.openai.com/v1',
-      model: config.openaiImportModel,
-      timeoutMs: AI_AUTOTAG_TIMEOUT_MS,
-      error: error instanceof Error ? error.message : 'Unknown autotagging error',
-    });
-    return 0;
-  }
-}
-
 function previewItems(items: unknown[], config: ImportAIConfig, rules: TagRule[]) {
   return items.slice(0, 5).map((item) => ({
     title: buildTitle(item, config),
@@ -856,49 +748,23 @@ function previewItems(items: unknown[], config: ImportAIConfig, rules: TagRule[]
 }
 
 async function generateAiConfig(sampleItems: unknown[]): Promise<ImportAIConfig> {
-  const fallback = normalizeConfig(null, sampleItems);
+  const sample = sampleItems[0];
+  const fields = Object.keys(flattenObject(sample));
   const requestId = createRequestId('import-config-ai');
-  const startedAt = Date.now();
-  try {
-    console.info(`[${requestId}] OpenAI request started: import config generation`);
-    const response = await withTimeout(
-      openai.chat.completions.create({
-        model: config.openaiImportModel,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: 'Return only JSON ImportAIConfig. Do not return code. Fields must reference flattened dot-paths from the sample.',
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              task: 'Analyze data sample and create safe import config.',
-              schema: {
-                entityType: 'string',
-                externalIdField: 'string|null',
-                titleFields: 'string[]',
-                descriptionFields: 'string[]',
-                fieldLabels: 'Record<string,string>',
-                importantFields: 'string[]',
-                ignoredFields: 'string[]',
-              },
-              sampleItems,
-            }).slice(0, 12000),
-          },
-        ],
-        ...compatibleChatTemperature(config.openaiImportModel, 0.1),
-        max_completion_tokens: 800,
-      }),
-      AI_CONFIG_TIMEOUT_MS,
-      `OpenAI import config request timed out after ${AI_CONFIG_TIMEOUT_MS}ms.`,
-    );
-    console.info(`[${requestId}] OpenAI request completed in ${Date.now() - startedAt}ms: import config generation`);
-    return normalizeConfig(JSON.parse(response.choices[0]?.message?.content || '{}'), sampleItems);
-  } catch (error) {
-    console.warn(`[${requestId}] OpenAI request failed after ${Date.now() - startedAt}ms: import config generation`, error);
-    return fallback;
-  }
+  const inferred = await inferImportConfig(sample, fields, async (system, payload, maxTokens) => {
+    const response = await withTimeout(openai.chat.completions.create({
+      model: config.openaiImportModel,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }],
+      ...compatibleChatTemperature(config.openaiImportModel, 0),
+      max_completion_tokens: maxTokens,
+    }, { maxRetries: 0, timeout: AI_CONFIG_TIMEOUT_MS }), AI_CONFIG_TIMEOUT_MS,
+      'Не удалось создать шаблон: истекло время ответа AI. Повторите анализ источника.');
+    if (response.choices[0]?.finish_reason !== 'stop') throw new Error('AI вернул неполный шаблон. Повторите анализ источника.');
+    console.info(`[${requestId}] Import template stage completed`);
+    return JSON.parse(response.choices[0]?.message?.content || '{}');
+  });
+  return normalizeConfig(inferred, sampleItems);
 }
 
 async function analyzeSourceUrl(url: string) {
@@ -1386,6 +1252,18 @@ export async function handleUpdateImport(req: Request, res: Response): Promise<v
   const data: Prisma.ImportSourceUpdateInput = {};
   if (body.name != null) data.name = parseString(body.name) || undefined;
   if (body.url != null) data.url = assertSafeSourceUrl(body.url);
+  if (body.format != null) {
+    if (!['json', 'xml', 'csv'].includes(String(body.format))) {
+      res.status(400).json({ error: 'Некорректный формат источника.' });
+      return;
+    }
+    data.format = String(body.format);
+  }
+  if (body.itemsPath != null) {
+    const path = parseString(body.itemsPath);
+    if (!path) { res.status(400).json({ error: 'Путь элементов обязателен.' }); return; }
+    data.itemsPath = path;
+  }
   if (body.status != null) {
     const status = parseString(body.status);
     if (!status || !['active', 'paused', 'error'].includes(status)) {
@@ -1467,10 +1345,16 @@ export async function runImport(importSourceId: string) {
     const totalRawItems = xmlItems?.totalItems ?? (Array.isArray(rawItems) ? rawItems.length : 0);
     const items = Array.isArray(rawItems) ? rawItems.slice(0, MAX_RUN_ITEMS) : [];
     const config = safeJsonParse<ImportAIConfig>(source.aiConfigJson, normalizeConfig(null, []));
+    config.descriptionTemplate = normalizeDescriptionTemplate(config.descriptionTemplate);
+    if (config.descriptionTemplate && items.length) {
+      const available = new Set(items.flatMap(item => Object.keys(flattenObject(item))));
+      if (config.titleFields.some(field => !available.has(field))) {
+        throw new Error('Структура источника изменилась. Обновите шаблон описания в настройках импорта.');
+      }
+    }
     const rules = normalizeTagRules(safeJsonParse(source.tagRulesJson, []));
     let createdItems = 0;
     let updatedItems = 0;
-    const processedItemIds: string[] = [];
     const seenItemIds: string[] = [];
     for (const item of items) {
       await assertNotCancelled();
@@ -1500,7 +1384,6 @@ export async function runImport(importSourceId: string) {
             isActive: true,
           },
         });
-        if (processedItemIds.length < MAX_AI_AUTOTAG_ITEMS) processedItemIds.push(updated.id);
         seenItemIds.push(updated.id);
         updatedItems += 1;
       } else {
@@ -1516,13 +1399,10 @@ export async function runImport(importSourceId: string) {
             contentHash,
           },
         });
-        if (processedItemIds.length < MAX_AI_AUTOTAG_ITEMS) processedItemIds.push(created.id);
         seenItemIds.push(created.id);
         createdItems += 1;
       }
     }
-    await assertNotCancelled();
-    await applyAiAutotagsToImportedItems(importSourceId, processedItemIds, rules);
     await assertNotCancelled();
     const finished = await prisma.$transaction(async (tx) => {
       const current = await tx.importRun.findUnique({ where: { id: run.id }, select: { status: true } });

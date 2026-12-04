@@ -1160,6 +1160,11 @@ export interface ImportAIConfig {
   fieldLabels: Record<string, string>;
   importantFields: string[];
   ignoredFields: string[];
+  descriptionTemplate?: {
+    version: 1;
+    entityLabel: string;
+    fields: Array<{ field: string; label: string; mode: 'value' | 'presence' | 'features'; unitField?: string; keywords?: string[] }>;
+  };
 }
 
 export interface ImportTagRule {
@@ -1417,7 +1422,7 @@ export async function createImportSource(payload: {
   return data.item as ImportSourceItem;
 }
 
-export async function updateImportSource(id: string, payload: Partial<Pick<ImportSourceItem, 'holdingId' | 'name' | 'url' | 'status' | 'schedule' | 'aiConfig' | 'tagRules'>>): Promise<ImportSourceItem> {
+export async function updateImportSource(id: string, payload: Partial<Pick<ImportSourceItem, 'holdingId' | 'name' | 'url' | 'format' | 'itemsPath' | 'status' | 'schedule' | 'aiConfig' | 'tagRules'>>): Promise<ImportSourceItem> {
   const res = await apiFetch(`${API_BASE}/api/imports/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },

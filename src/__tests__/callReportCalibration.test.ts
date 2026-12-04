@@ -115,6 +115,15 @@ describe('production call report calibration', () => {
     expect(normalizeUnifiedCallReport({ dialog: [{ mark: 'normal', comment: 'Нужно конкретное уточнение.', betterExample: example }, {}] },
       { totalScore: 60, transcript })!.dialog[0].betterExample).toBe(example);
   });
+  it.each(['Слушаю вас. Подскажите, какой автомобиль вас интересует?',
+    'Слушаю вас. С каким вопросом по покупке вы обращаетесь?',
+    'Слушаю вас. Предложу вариант с учётом вашего ответа.'])('1641/1656: ordinary enquiry wording is not a future customer fact: %s', example => {
+    const transcript = [manager('Слушаю вас.'), client('Меня интересует покупка в кредит с учётом нужд детей.')];
+    const report = normalizeUnifiedCallReport({ dialog: [{ mark: 'normal', comment: 'Нужно уточнить запрос.', betterExample: example }, {}] }, { totalScore: 60, transcript })!;
+    expect(report.dialog[0].betterExample).toBe(example);
+    const unsafe = normalizeUnifiedCallReport({ dialog: [{ mark: 'normal', comment: 'Нужно уточнить запрос.', betterExample: 'Слушаю вас. Для ваших детей подойдет просторный салон.' }, {}] }, { totalScore: 60, transcript })!;
+    expect(unsafe.dialog[0].betterExample).toBeNull();
+  });
   it('merges paraphrased repeated strengths without dropping independent actions', () => {
     expect(deduplicateReportStrengths(['Менеджер представился по имени.', 'Менеджер назвал компанию.',
       'Менеджер поздоровался и представился, назвал компанию.', 'Менеджер предложил визит.'])).toEqual([
@@ -229,6 +238,19 @@ describe('production call report calibration', () => {
     expect(confirmedTimeInDialog([turn('client', 'Приеду завтра в 12:00.'), turn('manager', 'Ждём вас завтра в 15:00.')])).toBe(false);
     expect(confirmedTimeInDialog([turn('manager', 'Приезжайте завтра в 12:00.'), turn('client', 'В двенадцать не подходит.'), turn('manager', 'Хорошо, пришлю расчёт.')])).toBe(false);
     expect(confirmedTimeInDialog([turn('manager', 'Приезжайте завтра в 12:00.'), turn('client', 'Хорошо, приеду.'), turn('client', 'Отменяю визит.')])).toBe(false);
+  });
+  it('1653: confirms a manager slot restated as a buyer proposal before the manager accepts', () => {
+    expect(confirmedTimeInDialog([
+      { role: 'manager', content: 'А приезжайте сегодня в 19:00, вас устроит?' },
+      { role: 'client', content: 'Могу подъехать сегодня, в 19:00. Подойдёт?' },
+      { role: 'manager', content: 'Подойдет, ждем вас.' },
+      { role: 'manager', content: 'До встречи.' },
+    ])).toBe(true);
+    expect(confirmedTimeInDialog([
+      { role: 'client', content: 'Могу подъехать завтра в 12:00. Подойдёт?' },
+      { role: 'manager', content: 'Вы сказали завтра в 12:00?' },
+      { role: 'client', content: 'Да.' },
+    ])).toBe(false);
   });
   it.each(['Покупку рассматриваете за наличные или в кредит?', 'Нужен автомат или механика?',
     'Автомобиль с пробегом или новый?'])('preserves an accepted appointment across an unrelated alternative: %s', question => {
